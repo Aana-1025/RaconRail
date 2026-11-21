@@ -45,10 +45,10 @@ describe('native synthetic shell', () => {
     unmount();
     expect(media.removeEventListener).toHaveBeenCalled();
   });
-  it('offers no file, credential or pretend sign-in form on unavailable private routes', () => {
+  it('offers no file, credential or destructive form on later unavailable controls', () => {
     const {container}=render(<MemoryRouter><Unavailable/></MemoryRouter>);
-    expect(screen.getByText(/Private investigations are not available/)).toBeTruthy();
+    expect(screen.getByText(/Private case creation and reopening are available/)).toBeTruthy();
     expect(container.querySelector('input, form')).toBeNull();
-    expect(screen.getByRole('link',{name:/Explore the synthetic example/}).getAttribute('href')).toBe('/example');
+    expect(screen.getByRole('link',{name:/Open private cases/}).getAttribute('href')).toBe('/cases');
   });
 });

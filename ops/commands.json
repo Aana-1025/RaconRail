@@ -152,6 +152,12 @@
         "{python}",
         "ops/verify_fault.py"
       ]
+    },
+    "case-integration": {
+      "argv": [
+        "{python}",
+        "ops/verify_cases.py"
+      ]
     }
   },
   "task_suites": {
@@ -315,6 +321,27 @@
           "fault-integration"
         ],
         "scope": "RR-07.2 synthetic-only forced local journal, ambiguous denial retry and independent-evidence recovery ports"
+      }
+    },
+    "RR-08": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","case-integration"],
+        "scope": "RR-08 owned case create/list/detail/reconcile and Orbit reopen slice with real local PostgreSQL/OIDC/HTTP/restart boundaries; no intake, lifecycle command, hosted or full accessibility acceptance"
+      }
+    },
+    "RR-08.1": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","case-integration"],
+        "scope": "RR-08.1 owned idempotent case API, quota/accounting, HMAC cursor, safe errors and real PostgreSQL/OIDC/HTTP boundaries"
+      }
+    },
+    "RR-08.2": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","case-integration"],
+        "scope": "RR-08.2 Orbit list/create/detail workflow and local restart/neighbor/closed-account verification; no full WCAG/device claim"
       }
     }
   }

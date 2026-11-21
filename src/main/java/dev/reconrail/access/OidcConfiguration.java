@@ -46,8 +46,8 @@ class OidcConfiguration {
         tokenClient.setRestClient(RestClient.builder().requestFactory(tokenFactory).messageConverters(converters->{converters.clear();converters.add(new org.springframework.http.converter.FormHttpMessageConverter());converters.add(new org.springframework.security.oauth2.core.http.converter.OAuth2AccessTokenResponseHttpMessageConverter());}).defaultStatusHandler(new org.springframework.security.oauth2.client.http.OAuth2ErrorResponseErrorHandler()).build());
         http.headers(h->h.referrerPolicy(p->p.policy(org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy.NO_REFERRER)))
             .securityContext(c->c.securityContextRepository(contexts)).requestCache(c->c.requestCache(new NullRequestCache()))
-            .authorizeHttpRequests(a->a.requestMatchers("/api/csrf","/api/auth/availability").permitAll().requestMatchers("/api/session","/api/auth/logout").authenticated().requestMatchers("/api/**").denyAll().anyRequest().permitAll())
-            .exceptionHandling(c->c.authenticationEntryPoint((r,s,x)->s.setStatus(401)).accessDeniedHandler((r,s,x)->s.setStatus(403)))
+            .authorizeHttpRequests(a->a.requestMatchers("/api/csrf","/api/auth/availability").permitAll().requestMatchers("/api/session","/api/auth/logout","/api/v1/cases","/api/v1/cases/**","/api/v1/commands/**").authenticated().requestMatchers("/api/**").denyAll().anyRequest().permitAll())
+            .exceptionHandling(c->c.authenticationEntryPoint((r,s,x)->writeProblem(s,401,"unauthenticated","Authentication required")).accessDeniedHandler((r,s,x)->writeProblem(s,403,"csrf_failed","Request verification failed")))
             .csrf(c->c.csrfTokenRepository(new HttpSessionCsrfTokenRepository()))
             .oauth2Login(c->c.tokenEndpoint(t->t.accessTokenResponseClient(tokenClient)).loginPage("/sign-in").authorizationEndpoint(a->a.authorizationRequestResolver(resolver).authorizationRequestRepository(new BoundedAuthorizationRequests(clock))).authorizedClientRepository(new DiscardAuthorizedClients())
                 .userInfoEndpoint(u->u.oidcUserService(request->{var token=request.getIdToken();var current=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();AppPrincipal previous=current!=null&&current.getPrincipal() instanceof AppPrincipal p?p:null;try{accounts.requireSameSubject(token.getIssuer().toString(),token.getSubject(),token.getAuthenticatedAt(),previous,clock.instant());}catch(IllegalArgumentException denied){throw new OAuth2AuthenticationException(new OAuth2Error("access_denied"));}return new DefaultOidcUser(List.of(new SimpleGrantedAuthority("ROLE_USER")),token);}))
@@ -62,5 +62,9 @@ class OidcConfiguration {
             }
         },CsrfFilter.class);
         return http.build();
+    }
+    private static void writeProblem(HttpServletResponse response,int status,String code,String title)throws IOException{
+        String id=UUID.randomUUID().toString();response.setStatus(status);response.setContentType("application/problem+json");response.setCharacterEncoding("UTF-8");response.setHeader("Cache-Control","no-store");if(status==401)response.setHeader("WWW-Authenticate","Session");
+        response.getWriter().write("{\"type\":\"urn:reconrail:problem:"+code+"\",\"title\":\""+title+"\",\"status\":"+status+",\"detail\":\""+title+".\",\"instance\":\"urn:uuid:"+id+"\",\"code\":\""+code+"\",\"requestId\":\""+id+"\"}");
     }
 }

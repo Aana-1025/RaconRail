@@ -6,15 +6,21 @@ import { Shell, Landing, Guide, Example, Unavailable, MissingPage } from './shel
 import './global.css';
 import { SessionTransport } from './session-transport';
 import { SignIn } from './sign-in';
+import { CaseTransport } from './case-transport';
+import { PrivateRoute, CasesHome, CreateCasePage, CaseDetailPage } from './cases';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 const sessionTransport = new SessionTransport(()=>{queryClient.clear();});
+const caseTransport = new CaseTransport(sessionTransport);
 sessionTransport.watch();
 const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/', element: <Landing/> }, { path: '/guide', element: <Guide/> },
   { path: '/example', element: <Example/> },
   { path: '/sign-in', element: <SignIn transport={sessionTransport}/> },
-  ...['/cases', '/account', '/closure-status'].map(path => ({path, element: <Unavailable/>})),
+  { path: '/cases', element: <PrivateRoute transport={sessionTransport}><CasesHome api={caseTransport}/></PrivateRoute> },
+  { path: '/cases/new', element: <PrivateRoute transport={sessionTransport}><CreateCasePage api={caseTransport}/></PrivateRoute> },
+  { path: '/cases/:caseId', element: <PrivateRoute transport={sessionTransport}><CaseDetailPage api={caseTransport}/></PrivateRoute> },
+  ...['/account', '/closure-status'].map(path => ({path, element: <Unavailable/>})),
   { path: '*', element: <MissingPage/> },
 ]}]);
 ReactDOM.createRoot(document.getElementById('root')!).render(

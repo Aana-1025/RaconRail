@@ -45,17 +45,19 @@ def verify(root,env,evidence):
             checks.append({'name':'real local Keycloak discovery ready','status':'PASS'})
             appenv=env.copy();appenv.update(SPRING_PROFILES_ACTIVE='auth',RR_AUTH_DEVELOPMENT='true',RR_AUTH_ORIGIN=origin,RR_AUTH_ISSUER=issuer,RR_AUTH_CLIENT_ID='reconrail-local',RR_AUTH_CLIENT_SECRET=client_secret,RR_AUTH_JDBC_URL=env['RR_TEST_JDBC_URL'],RR_AUTH_JDBC_USER=env['RR_TEST_JDBC_USER'],RR_AUTH_JDBC_PASSWORD=env['RR_TEST_JDBC_PASSWORD'])
             # Boot relaxed names map these environment variables to rr.auth.* properties.
-            logfile=(evidence/'oidc-app.log').open('w',encoding='utf-8')
             java=str(Path(env['JAVA_HOME'])/'bin'/('java.exe' if os.name=='nt' else 'java'))
-            app=subprocess.Popen([java,'-Duser.timezone=UTC','-jar',str(root/'target/reconrail-0.1.0-SNAPSHOT.jar'),f'--server.port={appport}'],env=appenv,stdout=logfile,stderr=subprocess.STDOUT)
-            for n in range(60):
-                try:
-                    r=requests.get(origin+'/api/session',timeout=2)
-                    if r.status_code==401:break
-                except requests.RequestException:pass
-                if app.poll() is not None:raise RuntimeError('Auth application startup failed')
-                time.sleep(1)
-            else:raise RuntimeError('Auth application readiness failed')
+            def start_application(logname):
+                output=(evidence/logname).open('w',encoding='utf-8')
+                process=subprocess.Popen([java,'-Duser.timezone=UTC','-jar',str(root/'target/reconrail-0.1.0-SNAPSHOT.jar'),f'--server.port={appport}'],env=appenv,stdout=output,stderr=subprocess.STDOUT)
+                for n in range(60):
+                    try:
+                        ready=requests.get(origin+'/api/session',timeout=2)
+                        if ready.status_code==401:return process,output
+                    except requests.RequestException:pass
+                    if process.poll() is not None:raise RuntimeError('Auth application startup failed')
+                    time.sleep(1)
+                raise RuntimeError('Auth application readiness failed')
+            app,logfile=start_application('oidc-app.log')
             if os.environ.get('RR_BROWSER_HOLD')=='1':
                 control=root/'.local-tools/research/rr06/browser-control.json';release=root/'.local-tools/research/rr06/browser-release'
                 if release.exists():release.unlink()
@@ -96,6 +98,21 @@ def verify(root,env,evidence):
             check('session cookie flags',any(c.name=='rr_dev_session' for c in browser.cookies))
             stage='replay';replay=browser.get(callback,allow_redirects=False,timeout=10);check('used authorization code/state cannot sign in again',redirects(replay,'/sign-in?error=login'))
             stage='second-subject';other=BrowserSession();r,_=login(other,'bob');bob=other.get(origin+'/api/session',timeout=5);check('two subjects with same email stay isolated',bob.status_code==200 and bob.json()['accountId']!=alice['accountId'])
+            if os.environ.get('RR_CASE_FLOW')=='1':
+                stage='case-create';csrf=browser.get(origin+'/api/csrf',timeout=5).json();case_body={'title':'Restart boundary','purposeContext':{'purpose':'Compare two saved sandbox views'},'providerNamespace':{'provider':'stripe','accountId':'acct_demo','sandboxId':'sandbox_demo','livemode':False},'appNamespace':{'systemId':'demo_orders','environmentId':'sandbox'}};headers={'Origin':origin,'X-CSRF-TOKEN':csrf['token'],'Command-Key':'rr08_case_command_0001','Content-Type':'application/json'}
+                anonymous=requests.get(origin+'/api/v1/cases',timeout=5);check('anonymous case list is safe problem JSON',anonymous.status_code==401 and anonymous.headers.get('Content-Type','').startswith('application/problem+json') and anonymous.json().get('code')=='unauthenticated')
+                missing_csrf=browser.post(origin+'/api/v1/cases',json=case_body,headers={'Origin':origin,'Command-Key':'rr08_case_command_0000'},timeout=5)
+                check('missing CSRF denies case creation safely',missing_csrf.status_code==403 and missing_csrf.headers.get('Content-Type','').startswith('application/problem+json'))
+                created=browser.post(origin+'/api/v1/cases',json=case_body,headers=headers,timeout=10);check('authenticated create commits authoritative case',created.status_code==201 and created.headers.get('Location','').startswith('/api/v1/cases/') and bool(created.headers.get('ETag')));case=created.json();case_id=case['id'];check('created case preserves exact immutable context',case['purposeContext']==case_body['purposeContext'] and case['namespaces']['provider']==case_body['providerNamespace'] and case['namespaces']['application']==case_body['appNamespace'])
+                replay=browser.post(origin+'/api/v1/cases',json=case_body,headers=headers,timeout=10);check('same create command replays one committed effect',replay.status_code==200 and replay.json()['id']==case_id)
+                changed=dict(case_body);changed['title']='Changed intent';conflict=browser.post(origin+'/api/v1/cases',json=changed,headers=headers,timeout=10);check('changed intent with same key is safe conflict',conflict.status_code==409 and conflict.json().get('code')=='idempotency_conflict')
+                listed=browser.get(origin+'/api/v1/cases',params={'state':'ACTIVE','pageSize':'1'},timeout=5);check('owned bounded list exposes visible page only',listed.status_code==200 and [v['id'] for v in listed.json()['items']]==[case_id] and 'total' not in listed.json())
+                foreign=other.get(origin+'/api/v1/cases/'+case_id,timeout=5);check('neighbor case detail is uniform not found',foreign.status_code==404 and foreign.json().get('code')=='not_found')
+                command=browser.get(origin+'/api/v1/commands/CREATE_CASE/rr08_case_command_0001',timeout=5);check('lost-response reconciliation resolves original effect',command.status_code==200 and command.json()=={'state':'COMMITTED','effectKind':'CASE','effectId':case_id})
+                stage='case-restart';app.terminate();app.wait(timeout=15);logfile.close();app,logfile=start_application('oidc-app-restart.log');check('restart invalidates old private session',browser.get(origin+'/api/session',timeout=5).status_code==401)
+                restarted=BrowserSession();response,_=login(restarted,'alice');check('reauthentication succeeds after restart',response.status_code in [302,303] and redirects(response,'/cases'));reopened=restarted.get(origin+'/api/v1/cases/'+case_id,timeout=5);check('durable case reopens after application restart',reopened.status_code==200 and reopened.json()['id']==case_id and reopened.json()['namespaces']==case['namespaces'])
+                closure_browser=BrowserSession();response,_=login(closure_browser,'alice');check('independent session is active before closure probe',response.status_code in [302,303] and closure_browser.get(origin+'/api/session',timeout=5).status_code==200)
+                browser=restarted
             stage='wrong-subject-reauthentication'
             cookie_before=next(c.value for c in browser.cookies if c.name=='rr_dev_session')
             for cookie in list(browser.cookies):
@@ -115,6 +132,10 @@ def verify(root,env,evidence):
             check('local session survives IdP outage',browser.get(origin+'/api/session',timeout=5).status_code==200)
             logout=browser.post(origin+'/api/auth/logout',headers={'Origin':origin,'X-CSRF-TOKEN':csrf['token']},timeout=5);check('local logout succeeds during IdP outage',logout.status_code==204)
             check('logout removes local authority',browser.get(origin+'/api/session',timeout=5).status_code==401)
+            if os.environ.get('RR_CASE_FLOW')=='1':
+                stage='case-closure';owned_container=env.get('RR_TEST_DB_CONTAINER','');label=run(['docker','inspect',owned_container,'--format','{{ index .Config.Labels "dev.reconrail.test" }}']);check('closure mutation targets owned disposable database',label==owned_container)
+                sql="UPDATE rr.account SET state='CLOSED',generation=generation+1,closed_at=CURRENT_TIMESTAMP WHERE account_id='"+alice['accountId']+"';";run(['docker','exec','-i',owned_container,'psql','-X','-v','ON_ERROR_STOP=1','-U','postgres','-d','reconrail','-c',sql])
+                closed_detail=closure_browser.get(origin+'/api/v1/cases/'+case_id,timeout=5);closed_list=closure_browser.get(origin+'/api/v1/cases',timeout=5);check('closed account cannot read detail or infer list count',closed_detail.status_code==401 and closed_list.status_code==401 and closed_detail.json().get('code')=='unauthenticated' and closed_list.json().get('code')=='unauthenticated')
     except Exception as error:
         diagnostic=str(error) if isinstance(error,RuntimeError) and str(error).startswith(('Missing callback','Assertion failed','Auth application','IdP readiness')) else type(error).__name__
         (evidence/'oidc-failure.json').write_text(json.dumps({'stage':stage,'reason':diagnostic}))
