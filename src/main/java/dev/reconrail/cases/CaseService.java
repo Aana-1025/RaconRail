@@ -45,7 +45,7 @@ final class CaseService {
         UUID caseId=UUID.randomUUID();Instant now=clock.instant().truncatedTo(ChronoUnit.MICROS);
         int inserted=jdbc.update("INSERT INTO rr.command_effect(account_id,account_generation,action,client_key,fingerprint_version,fingerprint,effect_id,effect_kind,outcome_code,created_at) VALUES(?,?,'CREATE_CASE',?,?,?,?, 'CASE','CREATED',?) ON CONFLICT(account_id,account_generation,action,client_key) DO NOTHING",
             principal.accountId(),principal.generation(),key,CaseFingerprint.VERSION,fingerprint,caseId,Timestamp.from(now));
-        if(inserted==0){var existing=effect(principal,key);if(existing.size()!=1)throw CaseProblem.unavailable();return existing(principal,fingerprint,existing.getFirst());}
+        if(inserted==0){var existing=effect(principal,"CREATE_CASE",key);if(existing.size()!=1)throw CaseProblem.unavailable();return existing(principal,fingerprint,existing.getFirst());}
         requireActiveLocked(principal);
         var workspace=jdbc.queryForMap("SELECT used_bytes,reserved_bytes FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE",principal.workspaceId(),principal.accountId());
         long caseBytes=CaseAccounting.caseRow(principal.workspaceId(),caseId,input.title(),input.purposeContext(),input.providerNamespace(),input.appNamespace(),now);
@@ -61,7 +61,7 @@ final class CaseService {
     }
 
     private Created reconcileTx(AppPrincipal principal,String key,byte[] fingerprint) {
-        limits();setWorkspace(principal.workspaceId());var rows=effect(principal,key);if(rows.size()!=1)throw CaseProblem.unavailable();return existing(principal,fingerprint,rows.getFirst());
+        limits();setWorkspace(principal.workspaceId());var rows=effect(principal,"CREATE_CASE",key);if(rows.size()!=1)throw CaseProblem.unavailable();return existing(principal,fingerprint,rows.getFirst());
     }
 
     private Created existing(AppPrincipal principal,byte[] fingerprint,Map<String,Object> row) {
@@ -90,15 +90,15 @@ final class CaseService {
     }
 
     Command command(AppPrincipal principal,String action,String key) {
-        if(!"CREATE_CASE".equals(action))throw CaseProblem.notFound();commandKey(key);
+        if(!Set.of("CREATE_CASE","UPLOAD_INTAKE").contains(action))throw CaseProblem.notFound();commandKey(key);
         return transaction.execute(status->{limits();setWorkspace(principal.workspaceId());
             requireActiveRead(principal);
-            var rows=effect(principal,key);if(rows.isEmpty())throw CaseProblem.notFound();var row=rows.getFirst();return new Command("COMMITTED",(String)row.get("effect_kind"),((UUID)row.get("effect_id")).toString());
+            var rows=effect(principal,action,key);if(rows.isEmpty())throw CaseProblem.notFound();var row=rows.getFirst();return new Command("COMMITTED",(String)row.get("effect_kind"),((UUID)row.get("effect_id")).toString());
         });
     }
 
-    private List<Map<String,Object>> effect(AppPrincipal principal,String key) {
-        return jdbc.queryForList("SELECT fingerprint_version,fingerprint,effect_id,effect_kind,outcome_code FROM rr.command_effect WHERE account_id=? AND account_generation=? AND action='CREATE_CASE' AND client_key=?",principal.accountId(),principal.generation(),key);
+    private List<Map<String,Object>> effect(AppPrincipal principal,String action,String key) {
+        return jdbc.queryForList("SELECT fingerprint_version,fingerprint,effect_id,effect_kind,outcome_code FROM rr.command_effect WHERE account_id=? AND account_generation=? AND action=? AND client_key=?",principal.accountId(),principal.generation(),action,key);
     }
     private void requireActiveLocked(AppPrincipal principal) {
         var rows=jdbc.queryForList("SELECT account_id FROM rr.account WHERE account_id=? AND generation=? AND state='ACTIVE' FOR UPDATE",principal.accountId(),principal.generation());if(rows.size()!=1)throw CaseProblem.notFound();

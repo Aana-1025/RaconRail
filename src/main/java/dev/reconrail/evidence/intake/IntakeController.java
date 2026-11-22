@@ -32,10 +32,10 @@ final class IntakeController {
     private static AppPrincipal principal(Authentication authentication){if(authentication==null||!(authentication.getPrincipal() instanceof AppPrincipal principal))throw new IntakeProblem(401,"unauthenticated");return principal;}
 }
 
-@RestControllerAdvice(assignableTypes=IntakeController.class)
+@RestControllerAdvice(assignableTypes={IntakeController.class,InputReviewController.class})
 @Profile("auth")
 final class IntakeProblems {
-    private static final Map<String,String> TITLES=Map.of("invalid_intake","Invalid evidence receipt","intake_too_large","Evidence receipt too large","intake_capacity_reached","Evidence intake is busy","dependency_unavailable","Service unavailable","not_found","Resource unavailable","idempotency_conflict","Command conflict","unauthenticated","Authentication required");
+    private static final Map<String,String> TITLES=Map.ofEntries(Map.entry("invalid_intake","Invalid evidence receipt"),Map.entry("intake_too_large","Evidence receipt too large"),Map.entry("intake_capacity_reached","Evidence intake is busy"),Map.entry("dependency_unavailable","Service unavailable"),Map.entry("not_found","Resource unavailable"),Map.entry("idempotency_conflict","Command conflict"),Map.entry("unauthenticated","Authentication required"),Map.entry("invalid_cursor","Invalid cursor"));
     @ExceptionHandler(IntakeProblem.class) ResponseEntity<Map<String,Object>> intake(IntakeProblem problem){return response(problem.status(),problem.code());}
     @ExceptionHandler(org.springframework.web.HttpMediaTypeNotSupportedException.class) ResponseEntity<Map<String,Object>> media(){return response(415,"invalid_intake");}
     @ExceptionHandler(Exception.class) ResponseEntity<Map<String,Object>> unexpected(){return response(500,"internal_error");}

@@ -164,6 +164,12 @@
         "{python}",
         "ops/verify_intakes.py"
       ]
+    },
+    "input-review-integration": {
+      "argv": [
+        "{python}",
+        "ops/verify_inputs.py"
+      ]
     }
   },
   "task_suites": {
@@ -369,6 +375,27 @@
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","intake-integration"],
         "scope": "RR-09.2 atomic db-scheduler dispatch, full strict validation, immutable input acceptance, cleanup-held slots and authoritative UI states"
+      }
+    },
+    "RR-10": {
+      "pg": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","input-review-integration"],
+        "scope": "RR-10 immutable accepted-input list/detail/record review, exact presence and money reconstruction, keyset cursors, duplicate-worker serialization and Orbit UI with real local PostgreSQL/OIDC/HTTP boundaries; no analysis run, raw export, retention or hosted acceptance"
+      }
+    },
+    "RR-10.1": {
+      "pg": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","input-review-integration"],
+        "scope": "RR-10.1 atomic immutable input allocation and simultaneous duplicate-worker accounting boundary"
+      }
+    },
+    "RR-10.2": {
+      "pg": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","input-review-integration"],
+        "scope": "RR-10.2 accepted-input descriptor and source-record review API plus Orbit UI, opaque cursors, exact values and no raw download"
       }
     }
   }

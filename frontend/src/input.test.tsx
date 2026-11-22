@@ -1,0 +1,14 @@
+import { render,screen } from '@testing-library/react';
+import { QueryClient,QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter,Route,Routes } from 'react-router';
+import { describe,expect,it,vi } from 'vitest';
+import { InputHistoryPage,InputReviewPage } from './input';
+import type { InputTransport,InputView } from './input-transport';
+
+const caseId='00000000-0000-4000-8000-000000001001',inputId='00000000-0000-4000-8000-000000001002';
+const descriptor:InputView={id:inputId,ordinal:'7',digests:{provider:'a'.repeat(64),application:'b'.repeat(64)},versions:{normalizerVersion:'stripe-card-order-normalizer-v1'},namespaces:{provider:{provider:'stripe',accountId:'acct_exact',sandboxId:'sandbox_exact',livemode:false},application:{systemId:'orders',environmentId:'sandbox'}},captureContext:{captureId:'00000000-0000-4000-8000-000000001003',providerCapturedAt:'2026-11-22T05:00:00Z',applicationCapturedAt:'2026-11-22T05:00:01Z',providerCoverage:'complete',applicationCoverage:'complete',providerSourceVersion:'2025-09-30.clover',applicationSourceVersion:'rr-app-export-v1',providerExporterVersion:'fixture-1',applicationExporterVersion:'fixture-1'},counts:{paymentIntents:'1',charges:'0',orders:'1'},validationSystemMs:'4'};
+function setup(path:string,api:Partial<InputTransport>){const client=new QueryClient({defaultOptions:{queries:{retry:false}}});return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[path]}><Routes><Route path="/cases/:caseId/inputs" element={<InputHistoryPage api={api as InputTransport}/>}/><Route path="/cases/:caseId/inputs/:inputId" element={<InputReviewPage api={api as InputTransport}/>}/></Routes></MemoryRouter></QueryClientProvider>);}
+describe('immutable input review',()=>{
+  it('renders exact money and distinguishes explicit null from missing',async()=>{const api={detail:vi.fn().mockResolvedValue(descriptor),records:vi.fn().mockResolvedValue({items:[{record:{kind:'payment_intent',id:'pi_exact',observation:{},captureMethod:null,amount:'99999999999999999999999999999999999999'},source:{artifactRole:'provider',recordIndex:0,fieldPointer:'/records/0'}}]})};setup(`/cases/${caseId}/inputs/${inputId}`,api);expect(await screen.findByText('99999999999999999999999999999999999999')).toBeTruthy();expect(screen.getByText('explicit null')).toBeTruthy();expect(screen.queryByText('status')).toBeNull();expect(screen.getByText('stripe-card-order-normalizer-v1')).toBeTruthy();});
+  it('keeps provisional receipts out of an empty accepted history',async()=>{const api={list:vi.fn().mockResolvedValue({items:[]})};setup(`/cases/${caseId}/inputs`,api);expect(await screen.findByRole('heading',{name:'No accepted inputs yet.'})).toBeTruthy();expect(screen.getByText(/Provisional or rejected receipts never appear/)).toBeTruthy();});
+});

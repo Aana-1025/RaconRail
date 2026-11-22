@@ -12,4 +12,5 @@ final class IntakeProblem extends RuntimeException {
     static IntakeProblem unavailable(Throwable cause){return new IntakeProblem(503,"dependency_unavailable",cause);}
     static IntakeProblem notFound(){return new IntakeProblem(404,"not_found");}
     static IntakeProblem conflict(){return new IntakeProblem(409,"idempotency_conflict");}
+    static IntakeProblem invalidCursor(){return new IntakeProblem(400,"invalid_cursor");}
 }

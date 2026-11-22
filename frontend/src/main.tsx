@@ -10,11 +10,14 @@ import { CaseTransport } from './case-transport';
 import { PrivateRoute, CasesHome, CreateCasePage, CaseDetailPage } from './cases';
 import { IntakeTransport } from './intake-transport';
 import { IntakePage } from './intake';
+import { InputTransport } from './input-transport';
+import { InputHistoryPage, InputReviewPage } from './input';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 const sessionTransport = new SessionTransport(()=>{queryClient.clear();});
 const caseTransport = new CaseTransport(sessionTransport);
 const intakeTransport = new IntakeTransport(sessionTransport);
+const inputTransport = new InputTransport(sessionTransport);
 sessionTransport.watch();
 const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/', element: <Landing/> }, { path: '/guide', element: <Guide/> },
@@ -25,6 +28,8 @@ const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/cases/:caseId', element: <PrivateRoute transport={sessionTransport}><CaseDetailPage api={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/intakes', element: <PrivateRoute transport={sessionTransport}><IntakePage api={intakeTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/intakes/:intakeId', element: <PrivateRoute transport={sessionTransport}><IntakePage api={intakeTransport}/></PrivateRoute> },
+  { path: '/cases/:caseId/inputs', element: <PrivateRoute transport={sessionTransport}><InputHistoryPage api={inputTransport}/></PrivateRoute> },
+  { path: '/cases/:caseId/inputs/:inputId', element: <PrivateRoute transport={sessionTransport}><InputReviewPage api={inputTransport}/></PrivateRoute> },
   ...['/account', '/closure-status'].map(path => ({path, element: <Unavailable/>})),
   { path: '*', element: <MissingPage/> },
 ]}]);
