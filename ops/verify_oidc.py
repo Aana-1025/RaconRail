@@ -35,15 +35,23 @@ def verify(root,env,evidence):
             realm={'realm':'reconrail','enabled':True,'duplicateEmailsAllowed':True,'registrationAllowed':False,'resetPasswordAllowed':False,'clients':[{'clientId':'reconrail-local','enabled':True,'publicClient':False,'secret':client_secret,'standardFlowEnabled':True,'directAccessGrantsEnabled':False,'redirectUris':[origin+'/login/oauth2/code/reconrail'],'webOrigins':[origin],'attributes':{'pkce.code.challenge.method':'S256'}}],'users':[{'username':u,'firstName':'Local','lastName':'Fixture','enabled':True,'email':'same-synthetic@example.invalid','emailVerified':True,'credentials':[{'type':'password','value':passwords[u],'temporary':False}]} for u in passwords]}
             realmfile=temp/'realm.json';realmfile.write_text(json.dumps(realm),encoding='utf-8')
             container=run(['docker','run','--detach','--rm','--name','rr-idp-'+secrets.token_hex(5),'--label','dev.reconrail.test=oidc','--memory','1g','--cpus','2','--publish',f'127.0.0.1:{kcport}:8080','--mount',f'type=bind,source={realmfile},target=/opt/keycloak/data/import/realm.json,readonly',IMAGE,'start-dev','--import-realm',f'--hostname=http://127.0.0.1:{kcport}','--http-enabled=true'])
-            for n in range(90):
+            # Cold Keycloak augmentation plus its first schema creation can exceed
+            # 90 seconds on a resource-constrained shared Docker Desktop host.
+            for n in range(180):
                 try:
                     r=requests.get(issuer+'/.well-known/openid-configuration',timeout=2)
                     if r.status_code==200:break
                 except requests.RequestException:pass
+                if n%5==4:
+                    state=subprocess.run(['docker','inspect',container,'--format','{{.State.Running}}'],capture_output=True,text=True,timeout=15)
+                    if state.returncode or state.stdout.strip()!='true':raise RuntimeError('IdP container exited before readiness')
                 time.sleep(1)
             else:raise RuntimeError('IdP readiness failed')
             checks.append({'name':'real local Keycloak discovery ready','status':'PASS'})
             appenv=env.copy();appenv.update(SPRING_PROFILES_ACTIVE='auth',RR_AUTH_DEVELOPMENT='true',RR_AUTH_ORIGIN=origin,RR_AUTH_ISSUER=issuer,RR_AUTH_CLIENT_ID='reconrail-local',RR_AUTH_CLIENT_SECRET=client_secret,RR_AUTH_JDBC_URL=env['RR_TEST_JDBC_URL'],RR_AUTH_JDBC_USER=env['RR_TEST_JDBC_USER'],RR_AUTH_JDBC_PASSWORD=env['RR_TEST_JDBC_PASSWORD'])
+            if os.environ.get('RR_INTAKE_FLOW')=='1':
+                staging=temp/'intake-staging';staging.mkdir()
+                appenv.update(RR_WORKER_JDBC_URL=env['RR_TEST_JDBC_URL'],RR_WORKER_JDBC_USER=env['RR_TEST_WORKER_USER'],RR_WORKER_JDBC_PASSWORD=env['RR_TEST_WORKER_PASSWORD'],RR_MAINTENANCE_JDBC_URL=env['RR_TEST_JDBC_URL'],RR_MAINTENANCE_JDBC_USER=env['RR_TEST_MAINTENANCE_USER'],RR_MAINTENANCE_JDBC_PASSWORD=env['RR_TEST_MAINTENANCE_PASSWORD'],RR_INTAKE_STAGING_ROOT=str(staging),RR_INTAKE_FREE_SPACE_FLOOR_BYTES='0')
             # Boot relaxed names map these environment variables to rr.auth.* properties.
             java=str(Path(env['JAVA_HOME'])/'bin'/('java.exe' if os.name=='nt' else 'java'))
             def start_application(logname):
@@ -109,6 +117,41 @@ def verify(root,env,evidence):
                 listed=browser.get(origin+'/api/v1/cases',params={'state':'ACTIVE','pageSize':'1'},timeout=5);check('owned bounded list exposes visible page only',listed.status_code==200 and [v['id'] for v in listed.json()['items']]==[case_id] and 'total' not in listed.json())
                 foreign=other.get(origin+'/api/v1/cases/'+case_id,timeout=5);check('neighbor case detail is uniform not found',foreign.status_code==404 and foreign.json().get('code')=='not_found')
                 command=browser.get(origin+'/api/v1/commands/CREATE_CASE/rr08_case_command_0001',timeout=5);check('lost-response reconciliation resolves original effect',command.status_code==200 and command.json()=={'state':'COMMITTED','effectKind':'CASE','effectId':case_id})
+                if os.environ.get('RR_INTAKE_FLOW')=='1':
+                    stage='intake-flow'
+                    import hashlib
+                    capture='00000000-0000-4000-8000-000000000909';provider_ns=case_body['providerNamespace'];app_ns=case_body['appNamespace']
+                    def envelope(role,version,records):return json.dumps({'schemaVersion':'rr-evidence-v1','role':role,'captureId':capture,'providerNamespace':provider_ns,'appNamespace':app_ns,'sourceVersion':version,'exporterVersion':'http-fixture-1','capturedAt':'2026-11-21T05:00:00Z','coverage':'complete','records':records},separators=(',',':')).encode()
+                    provider=envelope('provider','2025-09-30.clover',[{'kind':'payment_intent','id':'pi_http','observation':{},'status':'succeeded','amount':'1000','currency':'usd','latestChargeId':'ch_http'},{'kind':'charge','id':'ch_http','observation':{},'paymentIntentId':'pi_http','paid':True,'amount':'1000','currency':'usd'}])
+                    application=envelope('application','rr-app-export-v1',[{'kind':'order','id':'order_http','observation':{},'paymentReference':'pi_http','paymentState':'paid','expectedAmount':'1000','expectedCurrency':'usd'}])
+                    def upload(key,p=provider,a=application,extra=None,encoding=None):
+                        h={'Origin':origin,'X-CSRF-TOKEN':csrf['token'],'Command-Key':key,'X-RR-Provider-SHA256':hashlib.sha256(p).hexdigest(),'X-RR-Application-SHA256':hashlib.sha256(a).hexdigest()}
+                        if encoding:h['Content-Encoding']=encoding
+                        files=[('provider',('provider.json',p,'application/json')),('application',('application.json',a,'application/json'))]
+                        if extra:files.append(('third',('third.json',b'{}','application/json')))
+                        return browser.post(origin+'/api/v1/cases/'+case_id+'/intakes',headers=h,files=files,timeout=20)
+                    anonymous_intake=requests.post(origin+'/api/v1/cases/'+case_id+'/intakes',files={'provider':('p.json',provider,'application/json'),'application':('a.json',application,'application/json')},timeout=10);check('anonymous intake is denied before receipt',anonymous_intake.status_code in [401,403] and not any(staging.iterdir()))
+                    no_csrf=browser.post(origin+'/api/v1/cases/'+case_id+'/intakes',headers={'Origin':origin,'Command-Key':'rr09_http_nocsrf_001','X-RR-Provider-SHA256':hashlib.sha256(provider).hexdigest(),'X-RR-Application-SHA256':hashlib.sha256(application).hexdigest()},files={'provider':('p.json',provider,'application/json'),'application':('a.json',application,'application/json')},timeout=10);check('missing CSRF denies before intake staging',no_csrf.status_code==403 and not any(staging.iterdir()))
+                    received=upload('rr09_http_valid_0001');check('authenticated pair returns durable provisional receipt',received.status_code==202 and received.json()['state'] in ['VALIDATION_PENDING','VALIDATING'] and received.headers.get('Location','').endswith('/'+received.json()['id']));intake_id=received.json()['id']
+                    for _ in range(100):
+                        status=browser.get(origin+'/api/v1/cases/'+case_id+'/intakes/'+intake_id,timeout=5)
+                        if status.json()['state'] in ['ACCEPTED','REJECTED','LOST','EXPIRED']:break
+                        time.sleep(.1)
+                    check('whole pair becomes one accepted immutable input',status.status_code==200 and status.json()['state']=='ACCEPTED' and status.json()['counts']=={'paymentIntents':1,'charges':1,'orders':1} and bool(status.json().get('inputVersionId')))
+                    replay_upload=upload('rr09_http_valid_0001');check('equal upload command replays one intake',replay_upload.status_code==200 and replay_upload.json()['id']==intake_id)
+                    malformed=application[:-2]+b'x}';invalid=upload('rr09_http_invalid_001',a=malformed)
+                    check('late-invalid complete pair receives a trackable receipt',invalid.status_code==202);invalid_id=invalid.json()['id']
+                    for _ in range(100):
+                        invalid_status=browser.get(origin+'/api/v1/cases/'+case_id+'/intakes/'+invalid_id,timeout=5)
+                        if invalid_status.json()['state'] in ['REJECTED','LOST','EXPIRED']:break
+                        time.sleep(.1)
+                    check('late invalid pair rejects without false input success',invalid_status.json()['state']=='REJECTED' and 'inputVersionId' not in invalid_status.json())
+                    third=upload('rr09_http_third_0001',extra=True);check('third multipart part is rejected',third.status_code==400 and third.json().get('code')=='invalid_intake')
+                    compressed=upload('rr09_http_encoded_001',encoding='gzip');check('compressed transport is rejected before staging',compressed.status_code==400 and compressed.json().get('code')=='invalid_intake')
+                    for _ in range(30):
+                        if not any(staging.iterdir()):break
+                        time.sleep(.1)
+                    check('accepted rejected and malformed staging is physically removed',not any(staging.iterdir()))
                 stage='case-restart';app.terminate();app.wait(timeout=15);logfile.close();app,logfile=start_application('oidc-app-restart.log');check('restart invalidates old private session',browser.get(origin+'/api/session',timeout=5).status_code==401)
                 restarted=BrowserSession();response,_=login(restarted,'alice');check('reauthentication succeeds after restart',response.status_code in [302,303] and redirects(response,'/cases'));reopened=restarted.get(origin+'/api/v1/cases/'+case_id,timeout=5);check('durable case reopens after application restart',reopened.status_code==200 and reopened.json()['id']==case_id and reopened.json()['namespaces']==case['namespaces'])
                 closure_browser=BrowserSession();response,_=login(closure_browser,'alice');check('independent session is active before closure probe',response.status_code in [302,303] and closure_browser.get(origin+'/api/session',timeout=5).status_code==200)
@@ -137,7 +180,10 @@ def verify(root,env,evidence):
                 sql="UPDATE rr.account SET state='CLOSED',generation=generation+1,closed_at=CURRENT_TIMESTAMP WHERE account_id='"+alice['accountId']+"';";run(['docker','exec','-i',owned_container,'psql','-X','-v','ON_ERROR_STOP=1','-U','postgres','-d','reconrail','-c',sql])
                 closed_detail=closure_browser.get(origin+'/api/v1/cases/'+case_id,timeout=5);closed_list=closure_browser.get(origin+'/api/v1/cases',timeout=5);check('closed account cannot read detail or infer list count',closed_detail.status_code==401 and closed_list.status_code==401 and closed_detail.json().get('code')=='unauthenticated' and closed_list.json().get('code')=='unauthenticated')
     except Exception as error:
-        diagnostic=str(error) if isinstance(error,RuntimeError) and str(error).startswith(('Missing callback','Assertion failed','Auth application','IdP readiness')) else type(error).__name__
+        if container:
+            logs=subprocess.run(['docker','logs','--tail','400',container],capture_output=True,text=True,timeout=30)
+            (evidence/'oidc-container.log').write_text(logs.stdout+logs.stderr,encoding='utf-8')
+        diagnostic=str(error) if isinstance(error,RuntimeError) and str(error).startswith(('Missing callback','Assertion failed','Auth application','IdP readiness','IdP container')) else type(error).__name__
         (evidence/'oidc-failure.json').write_text(json.dumps({'stage':stage,'reason':diagnostic}))
         raise RuntimeError('OIDC integration failed at stage: '+stage) from None
     finally:

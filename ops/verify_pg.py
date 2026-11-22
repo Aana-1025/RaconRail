@@ -80,12 +80,18 @@ def main():
             if os.environ.get('RR_ACCESS_TESTS')=='1':
                 sql("CREATE ROLE rr_control_it LOGIN PASSWORD '"+password+"' IN ROLE rr_control;")
                 env.update(RR_TEST_JDBC_URL=env['RR_DB_URL'],RR_TEST_JDBC_USER='rr_control_it',RR_TEST_JDBC_PASSWORD=password,RR_TEST_DB_CONTAINER=name)
-                tests='JdbcSessionsIT,CaseJdbcIT' if os.environ.get('RR_CASE_TESTS')=='1' else 'JdbcSessionsIT'
+                tests='JdbcSessionsIT'
+                if os.environ.get('RR_CASE_TESTS')=='1':tests+=',CaseJdbcIT'
+                if os.environ.get('RR_INTAKE_TESTS')=='1':
+                    sql("CREATE ROLE rr_worker_it LOGIN PASSWORD '"+password+"' IN ROLE rr_worker;")
+                    sql("CREATE ROLE rr_maintenance_it LOGIN PASSWORD '"+password+"' IN ROLE rr_maintenance;")
+                    env.update(RR_TEST_WORKER_USER='rr_worker_it',RR_TEST_WORKER_PASSWORD=password,RR_TEST_MAINTENANCE_USER='rr_maintenance_it',RR_TEST_MAINTENANCE_PASSWORD=password)
+                    tests+=',IntakeJdbcIT'
                 args=wrapper+['--batch-mode','--settings','.mvn/settings.xml','-Dmaven.repo.local='+str(ROOT/'.local-tools/m2/repository'),'-DargLine=-Duser.timezone=UTC','-Dtest='+tests,'test']
                 access=call(args,env=env,ok=False)
                 (evidence/'jdbc-session-tests.log').write_text((access.stdout+access.stderr).replace(password,'[REDACTED]'),encoding='utf-8')
                 assert access.returncode==0,'Actual JDBC session tests failed; see local evidence'
-                checks.append({'name':'Actual nonowner Spring Session JDBC tests'+(' and owned case transaction tests' if os.environ.get('RR_CASE_TESTS')=='1' else ''),'status':'PASS'})
+                checks.append({'name':'Actual nonowner Spring Session JDBC tests'+(' and owned case transaction tests' if os.environ.get('RR_CASE_TESTS')=='1' else '')+(' and durable intake scheduler/worker tests' if os.environ.get('RR_INTAKE_TESTS')=='1' else ''),'status':'PASS'})
                 if os.environ.get('RR_OIDC_TESTS')=='1':
                     from verify_oidc import verify
                     verify(ROOT,env,evidence)
@@ -122,7 +128,7 @@ def main():
         if container:
             # Only the exact container created by this invocation is removed.
             result=call(['docker','rm','--force',container],ok=False);cleanup='REMOVED' if result.returncode==0 else 'FAILED'
-        scope_name='case-fixture-only' if os.environ.get('RR_CASE_TESTS')=='1' else ('security-fixture-only' if os.environ.get('RR_SECURITY_ONLY')=='1' else ('lifecycle-fixture-only' if os.environ.get('RR_FAULT_ONLY')=='1' else 'full-pg'))
+        scope_name='intake-fixture-only' if os.environ.get('RR_INTAKE_TESTS')=='1' else ('case-fixture-only' if os.environ.get('RR_CASE_TESTS')=='1' else ('security-fixture-only' if os.environ.get('RR_SECURITY_ONLY')=='1' else ('lifecycle-fixture-only' if os.environ.get('RR_FAULT_ONLY')=='1' else 'full-pg')))
         record={'scope':scope_name, 'status':locals().get('status','FAIL'),'checks':checks,'commands':commands,'image':locals().get('image'),'postgres_version':locals().get('version'),'cleanup':cleanup,'migration_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (ROOT/'src/main/resources/db/migration').glob('*.sql')}}
         (evidence/'manifest.json').write_text(json.dumps(record,indent=2)+'\n');print(str(evidence),flush=True)
         if cleanup=='FAILED':raise RuntimeError('Owned test container cleanup failed')

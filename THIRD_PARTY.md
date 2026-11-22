@@ -16,7 +16,7 @@ V3__framework_storage.sql adapts Spring Session4.1.1 and db-scheduler17.0.0 upst
 
 - https://github.com/kagkarlsson/db-scheduler/blob/v17.0.0/db-scheduler/src/test/resources/postgresql_tables.sql  -  source SHA256 250c9ce181b49dd0d0b51652c87473ff0fdc0dc8107614e5d9e00e4ea8bb9c15.
 
-Upstream Apache-2.0 license texts are retained under ops/db/licenses. The scheduler source is a schema example; its successful migration does not prove scheduler polling/enlistment integration. Spring Session runtime integration is now implemented; scheduler integration remains unverified. PostgreSQL image tests pin digest sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc (Linux amd64 verified as PostgreSQL18.7); the image is not shipped in the application artifact. Container-layer license/advisory clearance remains outside the four-coordinate query.
+Upstream Apache-2.0 license texts are retained under ops/db/licenses. db-scheduler17.0.0 core is now a direct runtime dependency for the bounded intake validator; the producer uses a transaction-aware control DataSource and the poller uses the maintenance role. Spring Session runtime integration is implemented. PostgreSQL image tests pin digest sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc (Linux amd64 verified as PostgreSQL18.7); the image is not shipped in the application artifact. Container-layer license/advisory clearance remains outside the earlier four-coordinate query; a complete refreshed dependency/advisory review remains a release gate.
 
 ## Authentication dependencies
 

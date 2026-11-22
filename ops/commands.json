@@ -158,6 +158,12 @@
         "{python}",
         "ops/verify_cases.py"
       ]
+    },
+    "intake-integration": {
+      "argv": [
+        "{python}",
+        "ops/verify_intakes.py"
+      ]
     }
   },
   "task_suites": {
@@ -342,6 +348,27 @@
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","case-integration"],
         "scope": "RR-08.2 Orbit list/create/detail workflow and local restart/neighbor/closed-account verification; no full WCAG/device claim"
+      }
+    },
+    "RR-09": {
+      "http": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","intake-integration"],
+        "scope": "RR-09 auth-before-spill two-file receipt, db-scheduler producer/worker, strict whole-pair acceptance and Orbit status UI with real local PostgreSQL/OIDC/HTTP boundaries; no hosted ingress, analysis, retention sweeper or release acceptance"
+      }
+    },
+    "RR-09.1": {
+      "http": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","intake-integration"],
+        "scope": "RR-09.1 private bounded staging, post-auth raw multipart receipt, byte/part/digest and admission boundaries"
+      }
+    },
+    "RR-09.2": {
+      "http": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","intake-integration"],
+        "scope": "RR-09.2 atomic db-scheduler dispatch, full strict validation, immutable input acceptance, cleanup-held slots and authoritative UI states"
       }
     }
   }

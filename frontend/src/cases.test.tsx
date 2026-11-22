@@ -20,9 +20,9 @@ describe('Orbit private case workflow',()=>{
     fireEvent.change(await screen.findByLabelText('Case title Optional · 1,024 UTF-8 bytes'),{target:{value:'Order review'}});fireEvent.change(screen.getByLabelText('Stripe account ID'),{target:{value:'acct_demo'}});fireEvent.change(screen.getByLabelText('Sandbox ID'),{target:{value:'sandbox_demo'}});fireEvent.change(screen.getByLabelText('Application system ID'),{target:{value:'orders'}});fireEvent.change(screen.getByLabelText('Environment ID'),{target:{value:'test'}});fireEvent.click(screen.getByRole('button',{name:'Create private case'}));
     expect(await screen.findByRole('heading',{name:'Two declared perspectives'})).toBeTruthy();expect(screen.getByText('false')).toBeTruthy();expect(localStorage.length).toBe(0);
   });
-  it('renders an owned detail with immutable namespaces and no pretend intake',async()=>{
+  it('renders an owned detail with immutable namespaces and an explicit paired intake action',async()=>{
     const request=vi.fn().mockResolvedValueOnce(Response.json(session)).mockResolvedValueOnce(Response.json(item));setup('/cases/'+item.id,request);
-    expect(await screen.findByText('acct_demo')).toBeTruthy();expect(screen.getByText('orders')).toBeTruthy();expect(screen.getByText(/will not accept files or pretend validation succeeded/)).toBeTruthy();expect(document.querySelector('input[type=file]')).toBeNull();
+    expect(await screen.findByText('acct_demo')).toBeTruthy();expect(screen.getByText('orders')).toBeTruthy();expect(screen.getByRole('link',{name:/Add paired evidence/}).getAttribute('href')).toBe('/cases/'+item.id+'/intakes');expect(document.querySelector('input[type=file]')).toBeNull();
   });
   it('offers sign-in without leaking a stale private list',async()=>{
     const request=vi.fn().mockResolvedValue(new Response(null,{status:401}));setup('/cases',request);expect(await screen.findByRole('heading',{name:'Sign in to continue.'})).toBeTruthy();expect(screen.queryByText('Order review')).toBeNull();

@@ -1,6 +1,7 @@
 package dev.reconrail.access;
 
 import org.springframework.context.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -24,13 +25,13 @@ public class SessionConfiguration {
         return origin;
     }
     @Bean Clock authClock(){return new SecurityClock();}
-    @Bean(destroyMethod="close") HikariDataSource controlDataSource(Environment e){
+    @Bean(name="controlDataSource",destroyMethod="close") @Primary HikariDataSource controlDataSource(Environment e){
         origin(e);var config=new HikariConfig();config.setJdbcUrl(required(e,"rr.auth.jdbc-url"));config.setUsername(required(e,"rr.auth.jdbc-user"));config.setPassword(required(e,"rr.auth.jdbc-password"));config.setMaximumPoolSize(6);config.setMinimumIdle(0);config.setConnectionTimeout(1000);config.setPoolName("rr-control");config.setConnectionInitSql("SET TIME ZONE 'UTC'");return new HikariDataSource(config);
     }
-    @Bean JdbcTemplate accessJdbc(DataSource dataSource){return new JdbcTemplate(dataSource);}
-    @Bean DataSourceTransactionManager accessTransactions(DataSource dataSource){return new DataSourceTransactionManager(dataSource);}
-    @Bean AccountBinder accountBinder(JdbcTemplate jdbc,DataSourceTransactionManager manager){return new AccountBinder(jdbc,manager);}
-    @Bean(destroyMethod="close") BoundedJdbcSessions sessionRepository(JdbcTemplate jdbc,DataSourceTransactionManager manager,Clock clock){
+    @Bean @Primary JdbcTemplate accessJdbc(@Qualifier("controlDataSource") DataSource dataSource){return new JdbcTemplate(dataSource);}
+    @Bean @Primary DataSourceTransactionManager accessTransactions(@Qualifier("controlDataSource") DataSource dataSource){return new DataSourceTransactionManager(dataSource);}
+    @Bean AccountBinder accountBinder(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") DataSourceTransactionManager manager){return new AccountBinder(jdbc,manager);}
+    @Bean(destroyMethod="close") BoundedJdbcSessions sessionRepository(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") DataSourceTransactionManager manager,Clock clock){
         var sessions=new BoundedJdbcSessions(jdbc,manager,new SessionAttributeCodec(SessionEnvelope.ephemeral()),clock);
         // A fresh unpredictable process key/counter never attempts to decode old sessions.
         sessions.invalidateForFreshKey();return sessions;
