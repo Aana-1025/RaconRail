@@ -32,7 +32,7 @@ final class CaseCursor {
         try {
             if(token==null||token.length()>2048||token.chars().filter(c->c=='.').count()!=1)throw CaseProblem.invalidCursor();
             String[] parts=token.split("\\.",-1);byte[] body=DECODER.decode(parts[0]),signature=DECODER.decode(parts[1]);
-            if(body.length!=75||signature.length!=32||!MessageDigest.isEqual(signature,mac(body)))throw CaseProblem.invalidCursor();
+            if(!ENCODER.encodeToString(body).equals(parts[0])||!ENCODER.encodeToString(signature).equals(parts[1])||body.length!=75||signature.length!=32||!MessageDigest.isEqual(signature,mac(body)))throw CaseProblem.invalidCursor();
             ByteBuffer in=ByteBuffer.wrap(body);if(in.get()!=1||!uuid(in).equals(principal.accountId())||in.getLong()!=principal.generation()||!uuid(in).equals(principal.workspaceId()))throw CaseProblem.invalidCursor();
             int encodedState=Byte.toUnsignedInt(in.get()),encodedSize=Byte.toUnsignedInt(in.get());
             if(encodedState!=("ACTIVE".equals(state)?1:2)||encodedSize!=pageSize||clock.instant().getEpochSecond()>=in.getLong())throw CaseProblem.invalidCursor();

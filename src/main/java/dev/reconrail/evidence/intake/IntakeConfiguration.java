@@ -5,6 +5,7 @@ import com.github.kagkarlsson.scheduler.serializer.Serializer;
 import com.github.kagkarlsson.scheduler.task.Task;
 import com.github.kagkarlsson.scheduler.task.helper.Tasks;
 import com.zaxxer.hikari.*;
+import dev.reconrail.investigations.run.*;
 import java.nio.file.Path;
 import java.time.Duration;
 import javax.sql.DataSource;
@@ -21,11 +22,16 @@ class IntakeConfiguration {
     @Bean(name="workerDataSource",destroyMethod="close") HikariDataSource workerDataSource(Environment e){return pool(e,"rr.worker",4,"rr-worker");}
     @Bean(name="maintenanceDataSource",destroyMethod="close") HikariDataSource maintenanceDataSource(Environment e){return pool(e,"rr.maintenance",2,"rr-maintenance");}
     @Bean JdbcTemplate workerJdbc(@Qualifier("workerDataSource")DataSource source){return new JdbcTemplate(source);}
+    @Bean JdbcTemplate maintenanceJdbc(@Qualifier("maintenanceDataSource")DataSource source){return new JdbcTemplate(source);}
     @Bean DataSourceTransactionManager workerTransactions(@Qualifier("workerDataSource")DataSource source){return new DataSourceTransactionManager(source);}
+    @Bean DataSourceTransactionManager maintenanceTransactions(@Qualifier("maintenanceDataSource")DataSource source){return new DataSourceTransactionManager(source);}
     @Bean Serializer validationSerializer(){return new ValidationTaskSerializer();}
-    @Bean Task<IntakeWork> validationTask(ValidationWorker worker){return Tasks.oneTime("rr-validate-intake-v1",IntakeWork.class).onFailureRetryLater().onDeadExecutionRevive().execute((instance,context)->worker.execute(instance.getData()));}
+    @Bean ValidationDispatch validationDispatch(ValidationWorker worker){return new ValidationDispatch(worker);}
+    @Bean Task<IntakeWork> validationTask(ValidationDispatch dispatch){return Tasks.oneTime("rr-validate-intake-v1",IntakeWork.class).onFailureRetryLater().onDeadExecutionRevive().execute((instance,context)->dispatch.execute(instance.getData()));}
+    @Bean Task<RunWork> analysisTask(RunWorker worker){return Tasks.oneTime("rr-analysis-run-v1",RunWork.class).onFailureRetryLater().execute((instance,context)->worker.execute(instance.getData()));}
     @Bean IntakeSchedulerProducer intakeSchedulerProducer(@Qualifier("controlDataSource")DataSource control,Task<IntakeWork> task,Serializer serializer){DataSource aware=new TransactionAwareDataSourceProxy(control);SchedulerClient client=SchedulerClient.Builder.create(aware,task).tableName("rr_internal.scheduled_tasks").serializer(serializer).build();return new IntakeSchedulerProducer(client,task);}
-    @Bean(initMethod="start",destroyMethod="stop") Scheduler validationScheduler(@Qualifier("maintenanceDataSource")DataSource maintenance,Task<IntakeWork> task,Serializer serializer){return Scheduler.create(maintenance,task).threads(1).pollingInterval(Duration.ofSeconds(1)).heartbeatInterval(Duration.ofSeconds(10)).missedHeartbeatsLimit(6).tableName("rr_internal.scheduled_tasks").serializer(serializer).shutdownMaxWait(Duration.ofSeconds(15)).build();}
+    @Bean(initMethod="start",destroyMethod="stop") Scheduler validationScheduler(@Qualifier("maintenanceDataSource")DataSource maintenance,Task<IntakeWork> task,Task<RunWork> analysisTask,Serializer serializer){return Scheduler.create(maintenance,task,analysisTask).threads(3).pollingInterval(Duration.ofSeconds(1)).heartbeatInterval(Duration.ofSeconds(10)).missedHeartbeatsLimit(6).tableName("rr_internal.scheduled_tasks").serializer(serializer).shutdownMaxWait(Duration.ofSeconds(15)).build();}
+    @Bean RunSchedulerProducer runSchedulerProducer(@Qualifier("controlDataSource")DataSource control,Task<RunWork> analysisTask,Serializer serializer){DataSource aware=new TransactionAwareDataSourceProxy(control);SchedulerClient client=SchedulerClient.Builder.create(aware,analysisTask).tableName("rr_internal.scheduled_tasks").serializer(serializer).build();return new RunSchedulerProducer(client,analysisTask);}
     private static HikariDataSource pool(Environment e,String prefix,int max,String name){var c=new HikariConfig();c.setJdbcUrl(required(e,prefix+".jdbc-url"));c.setUsername(required(e,prefix+".jdbc-user"));c.setPassword(required(e,prefix+".jdbc-password"));c.setMaximumPoolSize(max);c.setMinimumIdle(0);c.setConnectionTimeout(1000);c.setPoolName(name);c.setConnectionInitSql("SET TIME ZONE 'UTC'");return new HikariDataSource(c);}
     private static String required(Environment e,String name){String value=e.getProperty(name);if(value==null||value.isBlank())throw new IllegalStateException("MISSING_INTAKE_CONFIGURATION");return value;}
 }

@@ -12,6 +12,7 @@ export function Shell() {
     <header className={styles.header}>
       <Link className={styles.brand} to="/" aria-label="ReconRail home"><span className={styles.brandMark} aria-hidden="true">R</span>reconrail<span className={styles.sandbox}>sandbox</span></Link>
       <nav aria-label="Main navigation" className={styles.nav}><NavLink to="/" end>Overview</NavLink><NavLink to="/guide">How it works</NavLink></nav>
+      {/^\/cases\/[^/]+\/inputs\/[^/]+$/.test(location.pathname)&&<Link className={styles.workspaceLink} to={`${location.pathname}/review`}>Review run <Arrow/></Link>}
       <Link className={styles.workspaceLink} to="/cases">Workspace <Arrow/></Link>
     </header>
     <main id="main" ref={main}><Outlet/></main>

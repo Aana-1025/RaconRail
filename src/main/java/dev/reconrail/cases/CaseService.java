@@ -90,7 +90,7 @@ final class CaseService {
     }
 
     Command command(AppPrincipal principal,String action,String key) {
-        if(!Set.of("CREATE_CASE","UPLOAD_INTAKE").contains(action))throw CaseProblem.notFound();commandKey(key);
+        if(!Set.of("CREATE_CASE","UPLOAD_INTAKE","START_RUN").contains(action))throw CaseProblem.notFound();commandKey(key);
         return transaction.execute(status->{limits();setWorkspace(principal.workspaceId());
             requireActiveRead(principal);
             var rows=effect(principal,action,key);if(rows.isEmpty())throw CaseProblem.notFound();var row=rows.getFirst();return new Command("COMMITTED",(String)row.get("effect_kind"),((UUID)row.get("effect_id")).toString());

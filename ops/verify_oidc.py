@@ -1,10 +1,45 @@
 """Real local Keycloak authorization-code browser protocol checks; synthetic identities only."""
-import html,json,os,re,secrets,socket,subprocess,time,tempfile
+import html,json,os,re,secrets,socket,subprocess,time,tempfile,struct,uuid,hashlib
+from datetime import datetime,timezone
 import http.cookiejar
 from pathlib import Path
 from urllib.parse import urlsplit,urlunsplit,parse_qsl,urlencode
 import requests
 IMAGE='quay.io/keycloak/keycloak@sha256:c68e286cacd87b942ac1939a0a1481461109d6acd3a57dc496969a319a76bbf0'
+RUN_LAYOUTS={
+ 'Digests':[('provider','hexbytes',1,0),('application','hexbytes',1,0)],
+ 'ProviderNamespace':[('provider','text',1,0),('accountId','text',1,0),('sandboxId','text',1,0),('livemode','boolean',1,0)],
+ 'AppNamespace':[('systemId','text',1,0),('environmentId','text',1,0)],
+ 'Namespaces':[('provider','object:ProviderNamespace',1,0),('application','object:AppNamespace',1,0)],
+ 'CaptureContext':[(n,'uuid' if n=='captureId' else ('timestamp' if n.endswith('At') else 'text'),1,0) for n in ['captureId','providerCapturedAt','applicationCapturedAt','providerCoverage','applicationCoverage','providerSourceVersion','applicationSourceVersion','providerExporterVersion','applicationExporterVersion']],
+ 'FlowDeclarations':[(n,'boolean',1,1) for n in ['oneTime','fullOriginal','automaticCapture','noAdjustments','noSubscription','noConnect','noSplit']],
+ 'RunConfig':[('graceUs','integer',0,1),('freshnessLimitUs','integer',0,1),('flowDeclarations','object:FlowDeclarations',1,0)],
+ 'Review':[('inputVersionId','uuid',1,0),('inputDigests','object:Digests',1,0),('normalizerVersion','text',1,0),('namespaces','object:Namespaces',1,0),('captureContext','object:CaptureContext',1,0),('rulesVersion','text',1,0),('currencyVersion','text',1,0),('config','object:RunConfig',1,0),('referenceAt','timestamp',0,0)]}
+def run_canonical(domain,layout,value):
+    def sized(raw):return struct.pack('>I',len(raw))+raw
+    def obj(name,item):
+        fields=RUN_LAYOUTS[name];out=struct.pack('>I',len(fields))
+        for field,kind,required,nullable in fields:
+            if field not in item:
+                if required:raise ValueError('missing canonical field')
+                out+=b'\0'
+            elif item[field] is None:
+                if not nullable:raise ValueError('non-null canonical field')
+                out+=b'\1'
+            else:out+=b'\2'+typed(kind,item[field])
+        return out
+    def typed(kind,item):
+        if kind.startswith('object:'):return b'\x08'+obj(kind[7:],item)
+        if kind=='text':return b'\x01'+sized(item.encode())
+        if kind=='integer':return b'\x02'+sized(item.encode('ascii'))
+        if kind=='boolean':return b'\x05'+(b'\1' if item else b'\0')
+        if kind=='uuid':return b'\x03'+uuid.UUID(item).bytes
+        if kind=='hexbytes':return b'\x06'+sized(bytes.fromhex(item))
+        if kind=='timestamp':
+            parsed=datetime.fromisoformat(item.replace('Z','+00:00')).astimezone(timezone.utc);micros=int(parsed.timestamp())*1_000_000+parsed.microsecond
+            return b'\x04'+struct.pack('>q',micros)
+        raise ValueError(kind)
+    return domain.encode('ascii')+b'\0'+struct.pack('>I',1)+obj(layout,value)
 def verify(root,env,evidence):
     stage='setup';container=None;app=None;checks=[]
     def port():
@@ -150,6 +185,24 @@ def verify(root,env,evidence):
                         tampered=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id+'/records',params={'pageSize':'1','cursor':first_body['nextCursor'][:-1]+('A' if first_body['nextCursor'][-1]!='A' else 'B')},timeout=5);check('tampered input cursor fails closed',tampered.status_code==400 and tampered.json().get('code')=='invalid_cursor')
                         foreign_input=other.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id,timeout=5);check('neighbor account cannot infer accepted input',foreign_input.status_code==404 and foreign_input.json().get('code')=='not_found')
                         raw=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id+'/raw',timeout=5);check('accepted raw evidence has no download route',raw.status_code==404)
+                        if os.environ.get('RR_RUN_FLOW')=='1':
+                            stage='run-flow';config={'flowDeclarations':{name:None for name in ['oneTime','fullOriginal','automaticCapture','noAdjustments','noSubscription','noConnect','noSplit']}}
+                            review={'inputVersionId':input_id,'inputDigests':descriptor['digests'],'normalizerVersion':descriptor['versions']['normalizerVersion'],'namespaces':descriptor['namespaces'],'captureContext':descriptor['captureContext'],'rulesVersion':'stripe-card-order-v1','currencyVersion':'rr-currency-v1','config':config}
+                            run_body={'inputVersionId':input_id,'inputDigests':descriptor['digests'],'reviewDigest':hashlib.sha256(run_canonical('rr.review.v1','Review',review)).hexdigest(),'rulesVersion':'stripe-card-order-v1','currencyVersion':'rr-currency-v1','normalizerVersion':descriptor['versions']['normalizerVersion'],'config':config}
+                            run_headers={'Origin':origin,'X-CSRF-TOKEN':csrf['token'],'Command-Key':'rr11_run_command_0001','Content-Type':'application/json'}
+                            anonymous_run=requests.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers={'Origin':origin,'Command-Key':'rr11_anonymous_0001'},timeout=5);check('anonymous run request is denied before admission',anonymous_run.status_code in [401,403] and anonymous_run.headers.get('Content-Type','').startswith('application/problem+json') and anonymous_run.json().get('code') in ['unauthenticated','csrf_failed'])
+                            missing_run_csrf=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers={'Origin':origin,'Command-Key':'rr11_missing_csrf_001'},timeout=5);check('missing CSRF denies run admission',missing_run_csrf.status_code==403)
+                            started=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers=run_headers,timeout=10);check('frozen run and durable task are atomically accepted',started.status_code==202 and started.headers.get('Location','').endswith('/'+started.json()['id']) and started.json()['inputVersionId']==input_id and started.json()['state']=='QUEUED');run_id=started.json()['id']
+                            replay_run=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers=run_headers,timeout=10);check('equal start command replays one logical run',replay_run.status_code==200 and replay_run.json()['id']==run_id)
+                            changed_run=json.loads(json.dumps(run_body));changed_run['config']['flowDeclarations']['oneTime']=True;conflict_run=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=changed_run,headers=run_headers,timeout=10);check('changed start intent with same key is safe conflict',conflict_run.status_code==409 and conflict_run.json().get('code')=='idempotency_conflict')
+                            for _ in range(100):
+                                run_status=browser.get(origin+'/api/v1/cases/'+case_id+'/runs/'+run_id,timeout=5)
+                                if run_status.json()['state'] not in ['QUEUED','RUNNING','RETRY_WAIT']:break
+                                time.sleep(.1)
+                            check('polled worker owns one attempt and fails honestly before RR-12',run_status.status_code==200 and run_status.json()['state']=='FAILED' and run_status.json()['attemptCount']==1 and 'summary' not in run_status.json())
+                            run_list=browser.get(origin+'/api/v1/cases/'+case_id+'/runs',params={'pageSize':'1'},timeout=5);check('run history is bounded and authoritative',run_list.status_code==200 and [item['id'] for item in run_list.json()['items']]==[run_id] and 'total' not in run_list.json())
+                            foreign_run=other.get(origin+'/api/v1/cases/'+case_id+'/runs/'+run_id,timeout=5);check('neighbor account cannot infer a run',foreign_run.status_code==404 and foreign_run.json().get('code')=='not_found')
+                            run_command=browser.get(origin+'/api/v1/commands/START_RUN/rr11_run_command_0001',timeout=5);check('lost run response reconciles to committed effect',run_command.status_code==200 and run_command.json()=={'state':'COMMITTED','effectKind':'RUN','effectId':run_id})
                     malformed=application[:-2]+b'x}';invalid=upload('rr09_http_invalid_001',a=malformed)
                     check('late-invalid complete pair receives a trackable receipt',invalid.status_code==202);invalid_id=invalid.json()['id']
                     for _ in range(100):
@@ -163,7 +216,11 @@ def verify(root,env,evidence):
                         if not any(staging.iterdir()):break
                         time.sleep(.1)
                     check('accepted rejected and malformed staging is physically removed',not any(staging.iterdir()))
-                stage='case-restart';app.terminate();app.wait(timeout=15);logfile.close();app,logfile=start_application('oidc-app-restart.log');check('restart invalidates old private session',browser.get(origin+'/api/session',timeout=5).status_code==401)
+                stage='case-restart';app.terminate();app.wait(timeout=15);logfile.close()
+                owned_database=env.get('RR_TEST_DB_CONTAINER','');label=run(['docker','inspect',owned_database,'--format','{{ index .Config.Labels "dev.reconrail.test" }}']);check('exit verifier targets the owned disposable database',label==owned_database)
+                exit_sql="WITH exited AS (UPDATE rr.runtime_incarnation r SET state='EXITED',updated_at=CURRENT_TIMESTAMP,row_version=row_version+1 WHERE state='READY' AND NOT EXISTS (SELECT 1 FROM rr.case_execution_slot s WHERE s.runtime_id=r.runtime_id) RETURNING 1) SELECT count(*) FROM exited;"
+                exited=run(['docker','exec','-i',owned_database,'psql','-X','-tA','-v','ON_ERROR_STOP=1','-U','postgres','-d','reconrail','-c',exit_sql]);check('observed predecessor exit is recorded before restart',exited=='1')
+                app,logfile=start_application('oidc-app-restart.log');check('restart invalidates old private session',browser.get(origin+'/api/session',timeout=5).status_code==401)
                 restarted=BrowserSession();response,_=login(restarted,'alice');check('reauthentication succeeds after restart',response.status_code in [302,303] and redirects(response,'/cases'));reopened=restarted.get(origin+'/api/v1/cases/'+case_id,timeout=5);check('durable case reopens after application restart',reopened.status_code==200 and reopened.json()['id']==case_id and reopened.json()['namespaces']==case['namespaces'])
                 closure_browser=BrowserSession();response,_=login(closure_browser,'alice');check('independent session is active before closure probe',response.status_code in [302,303] and closure_browser.get(origin+'/api/session',timeout=5).status_code==200)
                 browser=restarted

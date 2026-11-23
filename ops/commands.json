@@ -170,6 +170,12 @@
         "{python}",
         "ops/verify_inputs.py"
       ]
+    },
+    "run-integration": {
+      "argv": [
+        "{python}",
+        "ops/verify_runs.py"
+      ]
     }
   },
   "task_suites": {
@@ -396,6 +402,27 @@
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","input-review-integration"],
         "scope": "RR-10.2 accepted-input descriptor and source-record review API plus Orbit UI, opaque cursors, exact values and no raw download"
+      }
+    },
+    "RR-11": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","run-integration"],
+        "scope": "RR-11 frozen idempotent run/task/admission transaction, lost-wake polling, physical claim limits, predecessor-exit proof and Orbit run status UI with real local PostgreSQL/OIDC/HTTP boundaries; no result persistence/publication, hosted recovery or release acceptance"
+      }
+    },
+    "RR-11.1": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","run-integration"],
+        "scope": "RR-11.1 frozen idempotent run/task/cap/quota transaction and lost-wake database polling recovery"
+      }
+    },
+    "RR-11.2": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","run-integration"],
+        "scope": "RR-11.2 versioned physical claim, per-case exclusion, two-run permit ceiling, duplicate rejection and explicit predecessor-exit proof"
       }
     }
   }

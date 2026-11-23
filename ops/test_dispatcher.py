@@ -48,13 +48,16 @@ class ScopedSuitePolicy(unittest.TestCase):
     def test_domain_overrides_remain_task_scoped(self):
         manifest=json.loads((rr.ROOT/'ops/commands.json').read_text())
         self.assertEqual('BLOCKED',manifest['suites']['domain']['status'])
-        self.assertEqual({'RR-04','RR-04.1','RR-04.2','RR-05','RR-05.1','RR-05.2','RR-06','RR-06.1','RR-06.2'},set(manifest['task_suites']))
+        expected={f'RR-{stage:02d}{suffix}' for stage in range(4,12) for suffix in ('','.1','.2')}
+        self.assertEqual(expected,set(manifest['task_suites']))
         self.assertEqual('BLOCKED',manifest['suites']['all']['status'])
+        integrations={'RR-06':'security-integration','RR-07':'fault-integration','RR-08':'case-integration','RR-09':'intake-integration','RR-10':'input-review-integration','RR-11':'run-integration'}
         for task in manifest['task_suites']:
-            if task.startswith('RR-06'):
-                suite=manifest['task_suites'][task]['security']
-                self.assertIn('security-integration',suite['commands'])
-                self.assertIn('not hosted security',suite['scope'])
+            prefix=task[:5]
+            if prefix in integrations:
+                suite=next(iter(manifest['task_suites'][task].values()))
+                self.assertEqual('IMPLEMENTED',suite['status'])
+                self.assertIn(integrations[prefix],suite['commands'])
                 continue
             suite=manifest['task_suites'][task]['domain']
             self.assertIn('domain-codec' if task.startswith('RR-04') else 'domain-evaluator',suite['commands'])
