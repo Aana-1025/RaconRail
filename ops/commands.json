@@ -176,6 +176,12 @@
         "{python}",
         "ops/verify_runs.py"
       ]
+    },
+    "output-integration": {
+      "argv": [
+        "{python}",
+        "ops/verify_outputs.py"
+      ]
     }
   },
   "task_suites": {
@@ -423,6 +429,27 @@
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","run-integration"],
         "scope": "RR-11.2 versioned physical claim, per-case exclusion, two-run permit ceiling, duplicate rejection and explicit predecessor-exit proof"
+      }
+    },
+    "RR-12": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","output-integration"],
+        "scope": "RR-12 attempt-private bounded result batches, current-authority checks, exact accounting, sealed atomic publication and published summary with real local PostgreSQL/OIDC/HTTP boundaries; no hosted recovery or release acceptance"
+      }
+    },
+    "RR-12.1": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","output-integration"],
+        "scope": "RR-12.1 attempt-private bounded batches, deterministic replay verification and failure cleanup"
+      }
+    },
+    "RR-12.2": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","output-integration"],
+        "scope": "RR-12.2 ordered authority locks, sealed manifest, exact charge and atomic published summary"
       }
     }
   }

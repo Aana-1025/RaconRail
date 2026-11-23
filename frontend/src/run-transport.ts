@@ -6,7 +6,9 @@ import type { SessionTransport } from './session-transport';
 export type Tri=boolean|null;
 export type RunConfig={graceUs?:string|null;freshnessLimitUs?:string|null;flowDeclarations:{oneTime:Tri;fullOriginal:Tri;automaticCapture:Tri;noAdjustments:Tri;noSubscription:Tri;noConnect:Tri;noSplit:Tri}};
 export type RunState='QUEUED'|'RUNNING'|'RETRY_WAIT'|'PUBLISHED'|'FAILED'|'EXPIRED'|'SUPPRESSED';
-export type RunView={id:string;inputVersionId:string;rulesVersion:string;currencyVersion:string;normalizerVersion:string;configDigest:string;referenceAt:string;state:RunState;attemptCount:number;requestedAt:string;deadlineAt:string};
+export type CheckCounts={eligible:string;consistent:string;discrepancy:string;moreEvidenceNeeded:string;unsupported:string;ambiguous:string};
+export type RunSummary={inputCounts:{paymentIntents:string;charges:string;orders:string};checks:{state:CheckCounts;currency:CheckCounts;amount:CheckCounts};findingCount:string;qualifiers:string[]};
+export type RunView={id:string;inputVersionId:string;rulesVersion:string;currencyVersion:string;normalizerVersion:string;configDigest:string;referenceAt:string;state:RunState;attemptCount:number;requestedAt:string;deadlineAt:string;summary?:RunSummary};
 export type RunPage={items:RunView[];nextCursor?:string};
 const field=(name:string,type:string,nullable=false)=>({name,type,required:true,nullable});
 const layouts:Layouts={

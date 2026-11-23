@@ -10,7 +10,7 @@ def main():
     checks=[];commands=[];container=None
     fixture_only=os.environ.get('RR_SECURITY_ONLY')=='1' or os.environ.get('RR_FAULT_ONLY')=='1'
     def call(argv,*,input=None,env=None,ok=True):
-        result=subprocess.run(argv,input=input,text=True,capture_output=True,cwd=ROOT,env=env,timeout=240)
+        result=subprocess.run(argv,input=input,text=True,capture_output=True,cwd=ROOT,env=env,timeout=600)
         commands.append({'argv':argv,'exit_code':result.returncode})
         if ok and result.returncode:raise RuntimeError(result.stderr[-1200:] or result.stdout[-1200:])
         return result

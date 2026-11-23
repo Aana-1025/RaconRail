@@ -199,7 +199,12 @@ def verify(root,env,evidence):
                                 run_status=browser.get(origin+'/api/v1/cases/'+case_id+'/runs/'+run_id,timeout=5)
                                 if run_status.json()['state'] not in ['QUEUED','RUNNING','RETRY_WAIT']:break
                                 time.sleep(.1)
-                            check('polled worker owns one attempt and fails honestly before RR-12',run_status.status_code==200 and run_status.json()['state']=='FAILED' and run_status.json()['attemptCount']==1 and 'summary' not in run_status.json())
+                            if os.environ.get('RR_OUTPUT_FLOW')=='1':
+                                summary=run_status.json().get('summary',{})
+                                (evidence/'run-status.json').write_text(json.dumps(run_status.json(),indent=2)+'\n',encoding='utf-8')
+                                check('polled worker atomically publishes one complete sealed summary',run_status.status_code==200 and run_status.json()['state']=='PUBLISHED' and run_status.json()['attemptCount']==1 and summary.get('inputCounts')=={'paymentIntents':'1','charges':'1','orders':'1'} and summary.get('findingCount')=='3' and set(summary.get('checks',{}))=={'state','currency','amount'})
+                            else:
+                                check('polled worker owns one terminal attempt',run_status.status_code==200 and run_status.json()['state'] in ['PUBLISHED','FAILED'] and run_status.json()['attemptCount']==1)
                             run_list=browser.get(origin+'/api/v1/cases/'+case_id+'/runs',params={'pageSize':'1'},timeout=5);check('run history is bounded and authoritative',run_list.status_code==200 and [item['id'] for item in run_list.json()['items']]==[run_id] and 'total' not in run_list.json())
                             foreign_run=other.get(origin+'/api/v1/cases/'+case_id+'/runs/'+run_id,timeout=5);check('neighbor account cannot infer a run',foreign_run.status_code==404 and foreign_run.json().get('code')=='not_found')
                             run_command=browser.get(origin+'/api/v1/commands/START_RUN/rr11_run_command_0001',timeout=5);check('lost run response reconciles to committed effect',run_command.status_code==200 and run_command.json()=={'state':'COMMITTED','effectKind':'RUN','effectId':run_id})
