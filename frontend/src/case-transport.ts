@@ -15,7 +15,14 @@ export class CaseTransport {
     const query=new URLSearchParams({state,pageSize:String(pageSize)});if(cursor)query.set('cursor',cursor);
     return this.json<CasePage>(await this.request('/api/v1/cases?'+query,{credentials:'same-origin',cache:'no-store'}));
   }
-  async detail(id:string):Promise<CaseView>{return this.json<CaseView>(await this.request('/api/v1/cases/'+encodeURIComponent(id),{credentials:'same-origin',cache:'no-store'}));}
+  detail(id:string, signal?:AbortSignal):Promise<CaseView>{
+    return this.session.privateRead(signal, async current => {
+      const response = await this.request('/api/v1/cases/'+encodeURIComponent(id),
+        {credentials:'same-origin',cache:'no-store',signal:current});
+      current.throwIfAborted();
+      return this.json<CaseView>(response);
+    });
+  }
   async create(command:CreateCase,key:string):Promise<CaseView>{
     const csrf=await this.json<{token:string;headerName:string}>(await this.request('/api/csrf',{credentials:'same-origin',cache:'no-store'}));
     if(csrf.headerName!=='X-CSRF-TOKEN')throw new ApiFailure(503,'dependency_unavailable');

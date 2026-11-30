@@ -14,6 +14,7 @@ import { InputTransport } from './input-transport';
 import { InputHistoryPage, InputReviewPage } from './input';
 import { RunTransport } from './run-transport';
 import { RunReviewPage, RunStatusPage } from './runs';
+import { FindingsPage } from './findings';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 const sessionTransport = new SessionTransport(()=>{queryClient.clear();});
@@ -35,6 +36,7 @@ const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/cases/:caseId/inputs/:inputId', element: <PrivateRoute transport={sessionTransport}><InputReviewPage api={inputTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/inputs/:inputId/review', element: <PrivateRoute transport={sessionTransport}><RunReviewPage inputs={inputTransport} runs={runTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/runs/:runId', element: <PrivateRoute transport={sessionTransport}><RunStatusPage runs={runTransport}/></PrivateRoute> },
+  { path: '/cases/:caseId/runs/:runId/findings/:findingId?', element: <PrivateRoute transport={sessionTransport}><FindingsPage runs={runTransport} cases={caseTransport}/></PrivateRoute> },
   ...['/account', '/closure-status'].map(path => ({path, element: <Unavailable/>})),
   { path: '*', element: <MissingPage/> },
 ]}]);

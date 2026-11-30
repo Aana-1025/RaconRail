@@ -8,6 +8,19 @@ export class SessionTransport {
   private controllers = new Set<AbortController>();
   constructor(private clearPrivate: () => void, private request: typeof fetch = (input,init)=>fetch(input,init)) {}
   invalidate() { this.epoch++; this.csrf=undefined;this.identity=undefined;for(const c of this.controllers)c.abort();this.controllers.clear();this.clearPrivate();for(const listener of this.listeners)listener(undefined); }
+  async privateRead<T>(signal: AbortSignal | undefined, read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const current = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    this.controllers.add(controller);
+    try {
+      current.throwIfAborted();
+      const result = await read(current);
+      current.throwIfAborted();
+      return result;
+    } finally {
+      this.controllers.delete(controller);
+    }
+  }
   async session(): Promise<SessionInfo | undefined> {
     const e=this.epoch;const c=new AbortController();this.controllers.add(c);
     try {

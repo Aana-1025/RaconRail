@@ -182,6 +182,9 @@
         "{python}",
         "ops/verify_outputs.py"
       ]
+    },
+    "findings-integration": {
+      "argv": ["{python}","ops/verify_findings.py"]
     }
   },
   "task_suites": {
@@ -450,6 +453,25 @@
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","output-integration"],
         "scope": "RR-12.2 ordered authority locks, sealed manifest, exact charge and atomic published summary"
+      }
+    },
+    "RR-13": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","findings-integration"],
+        "scope": "Published scoped findings against local PostgreSQL, Keycloak, HTTP and Chromium with an independent financial fixture and late-response denial"
+      }
+    },
+    "RR-13.1": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","findings-integration"]
+      }
+    },
+    "RR-13.2": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","findings-integration"]
       }
     }
   }

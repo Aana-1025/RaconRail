@@ -19,7 +19,46 @@ export function RunReviewPage({inputs,runs}:{inputs:InputTransport;runs:RunTrans
 }
 
 export function RunStatusPage({runs}:{runs:RunTransport}){
-  const{caseId='',runId=''}=useParams();const query=useQuery({queryKey:['run',caseId,runId],queryFn:()=>runs.detail(caseId,runId),refetchInterval:q=>q.state.data&&['QUEUED','RUNNING','RETRY_WAIT'].includes(q.state.data.state)?1000:false});
+  const{caseId='',runId=''}=useParams();const query=useQuery({queryKey:['run',caseId,runId],queryFn:({signal})=>runs.detail(caseId,runId,signal),refetchInterval:q=>q.state.data&&['QUEUED','RUNNING','RETRY_WAIT'].includes(q.state.data.state)?1000:false});
   if(query.isPending)return <main className={styles.page}><p>Opening run status…</p></main>;if(query.isError)return <main className={styles.page}><div role="alert" className={styles.stateBox}><h1>Run unavailable.</h1></div></main>;const run=query.data;
-  return <main className={styles.page}><nav className={styles.breadcrumb} aria-label="Breadcrumb"><Link to={`/cases/${caseId}`}>Case</Link><span>/</span><span>Run status</span></nav><header className={skin.status}><div><p className={styles.eyebrow}>Authoritative run status</p><h1 tabIndex={-1}>{run.state.replace('_',' ')}</h1><p>{['QUEUED','RUNNING','RETRY_WAIT'].includes(run.state)?'The durable worker boundary is active. This page polls bounded status only—no estimated percentage is invented.':run.state==='PUBLISHED'?'A complete, sealed result is available.':'No result was published from this run.'}</p></div><span aria-hidden="true">{run.state==='PUBLISHED'?'✓':run.state==='RUNNING'?'↻':'◎'}</span></header>{run.summary&&<section className={styles.paper} aria-labelledby="result-summary"><p className={styles.eyebrow}>Sealed result</p><h2 id="result-summary">Comparison summary</h2><dl className={skin.frozen}><div><dt>Payment intents</dt><dd>{run.summary.inputCounts.paymentIntents}</dd></div><div><dt>Charges</dt><dd>{run.summary.inputCounts.charges}</dd></div><div><dt>Orders</dt><dd>{run.summary.inputCounts.orders}</dd></div><div><dt>Findings</dt><dd>{run.summary.findingCount}</dd></div>{Object.entries(run.summary.checks).map(([name,count])=><div key={name}><dt>{name}</dt><dd>{count.consistent} consistent · {count.discrepancy} discrepant · {count.moreEvidenceNeeded} need evidence</dd></div>)}</dl><h3>Qualification boundary</h3><ul>{run.summary.qualifiers.map(value=><li key={value}><code>{value}</code></li>)}</ul></section>}<section className={styles.paper}><dl className={skin.frozen}><div><dt>Run</dt><dd><code>{run.id}</code></dd></div><div><dt>Input</dt><dd><code>{run.inputVersionId}</code></dd></div><div><dt>Attempts</dt><dd>{run.attemptCount} of 2 maximum</dd></div><div><dt>Requested</dt><dd>{run.requestedAt}</dd></div><div><dt>Original deadline</dt><dd>{run.deadlineAt}</dd></div><div><dt>Configuration digest</dt><dd><code>{run.configDigest}</code></dd></div></dl><Link className={styles.secondary} to={`/cases/${caseId}/inputs/${run.inputVersionId}`}>Return to frozen input</Link></section></main>;
+  return <main className={styles.page}>
+    <nav className={styles.breadcrumb} aria-label="Breadcrumb">
+      <Link to={`/cases/${caseId}`}>Case</Link><span>/</span><span>Run status</span>
+    </nav>
+    <header className={skin.status}>
+      <div><p className={styles.eyebrow}>Authoritative run status</p>
+        <h1 tabIndex={-1}>{run.state.replace('_',' ')}</h1>
+        <p>{['QUEUED','RUNNING','RETRY_WAIT'].includes(run.state)
+          ? 'This page refreshes as the run progresses.'
+          : run.state==='PUBLISHED' ? 'A complete, sealed result is available.' : 'No result was published from this run.'}</p>
+        {run.state==='PUBLISHED' && <Link className={styles.primary} to={`/cases/${caseId}/runs/${runId}/findings`}>Open published findings</Link>}
+      </div>
+      <span aria-hidden="true">{run.state==='PUBLISHED'?'✓':run.state==='RUNNING'?'↻':'◎'}</span>
+    </header>
+    {run.summary && <section className={styles.paper} aria-labelledby="result-summary">
+      <h2 id="result-summary">Comparison summary</h2>
+      <dl className={skin.frozen}>
+        <div><dt>Payment intents</dt><dd>{run.summary.inputCounts.paymentIntents}</dd></div>
+        <div><dt>Charges</dt><dd>{run.summary.inputCounts.charges}</dd></div>
+        <div><dt>Orders</dt><dd>{run.summary.inputCounts.orders}</dd></div>
+        <div><dt>Findings</dt><dd>{run.summary.findingCount}</dd></div>
+        {Object.entries(run.summary.checks).map(([name,count])=><div key={name}><dt>{name}</dt>
+          <dd>{count.consistent} consistent · {count.discrepancy} discrepant · {count.moreEvidenceNeeded} need evidence · {count.unsupported} unsupported · {count.ambiguous} ambiguous</dd>
+        </div>)}
+      </dl>
+      <h3>Qualification boundary</h3>
+      <ul>{run.summary.qualifiers.map(value=><li key={value}><code>{value}</code></li>)}</ul>
+    </section>}
+    <section className={styles.paper}>
+      <dl className={skin.frozen}>
+        <div><dt>Run</dt><dd><code>{run.id}</code></dd></div>
+        <div><dt>Input</dt><dd><code>{run.inputVersionId}</code></dd></div>
+        <div><dt>Attempts</dt><dd>{run.attemptCount} of 2 maximum</dd></div>
+        <div><dt>Requested</dt><dd>{run.requestedAt}</dd></div>
+        <div><dt>Original deadline</dt><dd>{run.deadlineAt}</dd></div>
+        <div><dt>Configuration digest</dt><dd><code>{run.configDigest}</code></dd></div>
+      </dl>
+      <Link className={styles.secondary} to={`/cases/${caseId}/inputs/${run.inputVersionId}`}>Return to frozen input</Link>
+    </section>
+  </main>;
 }

@@ -159,6 +159,12 @@ def verify(root,env,evidence):
                     def envelope(role,version,records):return json.dumps({'schemaVersion':'rr-evidence-v1','role':role,'captureId':capture,'providerNamespace':provider_ns,'appNamespace':app_ns,'sourceVersion':version,'exporterVersion':'http-fixture-1','capturedAt':'2026-11-21T05:00:00Z','coverage':'complete','records':records},separators=(',',':')).encode()
                     provider=envelope('provider','2025-09-30.clover',[{'kind':'payment_intent','id':'pi_http','observation':{},'status':'succeeded','amount':'1000','currency':'usd','latestChargeId':'ch_http'},{'kind':'charge','id':'ch_http','observation':{},'paymentIntentId':'pi_http','paid':True,'amount':'1000','currency':'usd'}])
                     application=envelope('application','rr-app-export-v1',[{'kind':'order','id':'order_http','observation':{},'paymentReference':'pi_http','paymentState':'paid','expectedAmount':'1000','expectedCurrency':'usd'}])
+                    findings_flow=os.environ.get('RR_FINDINGS_FLOW')=='1'
+                    if findings_flow:
+                        from verify_findings import financial_fixture, verify_findings
+                        provider,application,exact_amount=financial_fixture(root,envelope)
+                    else:
+                        exact_amount='1000'
                     def upload(key,p=provider,a=application,extra=None,encoding=None):
                         h={'Origin':origin,'X-CSRF-TOKEN':csrf['token'],'Command-Key':key,'X-RR-Provider-SHA256':hashlib.sha256(p).hexdigest(),'X-RR-Application-SHA256':hashlib.sha256(a).hexdigest()}
                         if encoding:h['Content-Encoding']=encoding
@@ -180,13 +186,15 @@ def verify(root,env,evidence):
                         inputs=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs',params={'pageSize':'1'},timeout=5);check('accepted input history is bounded and excludes provisional receipts',inputs.status_code==200 and len(inputs.json()['items'])==1 and inputs.json().get('nextCursor') is None)
                         descriptor=inputs.json()['items'][0];check('input descriptor preserves exact identity versions digests and string counts',descriptor['id']==input_id and descriptor['versions']=={'normalizerVersion':'stripe-card-order-normalizer-v1'} and descriptor['digests']=={'provider':hashlib.sha256(provider).hexdigest(),'application':hashlib.sha256(application).hexdigest()} and descriptor['counts']=={'paymentIntents':'1','charges':'1','orders':'1'})
                         detail=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id,timeout=5);check('accepted input detail is immutable and authoritative',detail.status_code==200 and detail.json()==descriptor)
-                        first=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id+'/records',params={'pageSize':'1'},timeout=5);first_body=first.json();check('record page returns source locator and opaque continuation',first.status_code==200 and first_body['items'][0]['record']['id']=='pi_http' and first_body['items'][0]['record']['amount']=='1000' and first_body['items'][0]['source']=={'artifactRole':'provider','recordIndex':0,'fieldPointer':'/records/0'} and bool(first_body.get('nextCursor')))
+                        first=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id+'/records',params={'pageSize':'1'},timeout=5);first_body=first.json();check('record page returns source locator and opaque continuation',first.status_code==200 and first_body['items'][0]['record']['id']=='pi_http' and first_body['items'][0]['record']['amount']==exact_amount and first_body['items'][0]['source']=={'artifactRole':'provider','recordIndex':0,'fieldPointer':'/records/0'} and bool(first_body.get('nextCursor')))
                         second=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id+'/records',params={'pageSize':'1','cursor':first_body['nextCursor']},timeout=5);check('record keyset continuation has stable source order',second.status_code==200 and second.json()['items'][0]['record']['id']=='ch_http' and bool(second.json().get('nextCursor')))
                         tampered=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id+'/records',params={'pageSize':'1','cursor':first_body['nextCursor'][:-1]+('A' if first_body['nextCursor'][-1]!='A' else 'B')},timeout=5);check('tampered input cursor fails closed',tampered.status_code==400 and tampered.json().get('code')=='invalid_cursor')
                         foreign_input=other.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id,timeout=5);check('neighbor account cannot infer accepted input',foreign_input.status_code==404 and foreign_input.json().get('code')=='not_found')
                         raw=browser.get(origin+'/api/v1/cases/'+case_id+'/inputs/'+input_id+'/raw',timeout=5);check('accepted raw evidence has no download route',raw.status_code==404)
                         if os.environ.get('RR_RUN_FLOW')=='1':
                             stage='run-flow';config={'flowDeclarations':{name:None for name in ['oneTime','fullOriginal','automaticCapture','noAdjustments','noSubscription','noConnect','noSplit']}}
+                            if findings_flow:
+                                config={'flowDeclarations':dict.fromkeys(config['flowDeclarations'],True),'graceUs':'60000000'}
                             review={'inputVersionId':input_id,'inputDigests':descriptor['digests'],'normalizerVersion':descriptor['versions']['normalizerVersion'],'namespaces':descriptor['namespaces'],'captureContext':descriptor['captureContext'],'rulesVersion':'stripe-card-order-v1','currencyVersion':'rr-currency-v1','config':config}
                             run_body={'inputVersionId':input_id,'inputDigests':descriptor['digests'],'reviewDigest':hashlib.sha256(run_canonical('rr.review.v1','Review',review)).hexdigest(),'rulesVersion':'stripe-card-order-v1','currencyVersion':'rr-currency-v1','normalizerVersion':descriptor['versions']['normalizerVersion'],'config':config}
                             run_headers={'Origin':origin,'X-CSRF-TOKEN':csrf['token'],'Command-Key':'rr11_run_command_0001','Content-Type':'application/json'}
@@ -194,7 +202,7 @@ def verify(root,env,evidence):
                             missing_run_csrf=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers={'Origin':origin,'Command-Key':'rr11_missing_csrf_001'},timeout=5);check('missing CSRF denies run admission',missing_run_csrf.status_code==403)
                             started=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers=run_headers,timeout=10);check('frozen run and durable task are atomically accepted',started.status_code==202 and started.headers.get('Location','').endswith('/'+started.json()['id']) and started.json()['inputVersionId']==input_id and started.json()['state']=='QUEUED');run_id=started.json()['id']
                             replay_run=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers=run_headers,timeout=10);check('equal start command replays one logical run',replay_run.status_code==200 and replay_run.json()['id']==run_id)
-                            changed_run=json.loads(json.dumps(run_body));changed_run['config']['flowDeclarations']['oneTime']=True;conflict_run=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=changed_run,headers=run_headers,timeout=10);check('changed start intent with same key is safe conflict',conflict_run.status_code==409 and conflict_run.json().get('code')=='idempotency_conflict')
+                            changed_run=json.loads(json.dumps(run_body));changed_run['config']['flowDeclarations']['oneTime']=not findings_flow;conflict_run=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=changed_run,headers=run_headers,timeout=10);check('changed start intent with same key is safe conflict',conflict_run.status_code==409 and conflict_run.json().get('code')=='idempotency_conflict')
                             for _ in range(100):
                                 run_status=browser.get(origin+'/api/v1/cases/'+case_id+'/runs/'+run_id,timeout=5)
                                 if run_status.json()['state'] not in ['QUEUED','RUNNING','RETRY_WAIT']:break
@@ -208,6 +216,9 @@ def verify(root,env,evidence):
                             run_list=browser.get(origin+'/api/v1/cases/'+case_id+'/runs',params={'pageSize':'1'},timeout=5);check('run history is bounded and authoritative',run_list.status_code==200 and [item['id'] for item in run_list.json()['items']]==[run_id] and 'total' not in run_list.json())
                             foreign_run=other.get(origin+'/api/v1/cases/'+case_id+'/runs/'+run_id,timeout=5);check('neighbor account cannot infer a run',foreign_run.status_code==404 and foreign_run.json().get('code')=='not_found')
                             run_command=browser.get(origin+'/api/v1/commands/START_RUN/rr11_run_command_0001',timeout=5);check('lost run response reconciles to committed effect',run_command.status_code==200 and run_command.json()=={'state':'COMMITTED','effectKind':'RUN','effectId':run_id})
+                            if findings_flow:
+                                stage='findings-flow'
+                                verify_findings(root,env,temp,evidence,origin,case_id,run_id,input_id,browser,other,check,run_status.json(),review,run_body,run_headers,run_canonical,login,BrowserSession)
                     malformed=application[:-2]+b'x}';invalid=upload('rr09_http_invalid_001',a=malformed)
                     check('late-invalid complete pair receives a trackable receipt',invalid.status_code==202);invalid_id=invalid.json()['id']
                     for _ in range(100):

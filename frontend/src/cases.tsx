@@ -11,13 +11,24 @@ const message=(error:unknown)=>error instanceof ApiFailure&&error.code==='invali
 
 export function PrivateRoute({transport,children}:{transport:SessionTransport;children:ReactNode}){
   const [state,setState]=useState<{loading:boolean;session?:SessionInfo}>({loading:true});
-  useEffect(()=>{let active=true;void transport.session().then(session=>{if(active)setState({loading:false,session});}).catch(()=>{if(active)setState({loading:false});});return()=>{active=false;};},[transport]);
+  useEffect(()=>{
+    let active = true;
+    const unsubscribe = transport.subscribe(session => setState({loading:false,session}));
+    void transport.session().catch(() => { if (active) setState({loading:false}); });
+    return () => { active = false; unsubscribe(); };
+  },[transport]);
+  const expiresAt = state.session?.expiresAt;
+  useEffect(()=>{
+    if (!expiresAt) return;
+    const timer = window.setTimeout(() => transport.invalidate(), Math.max(0, Date.parse(expiresAt) - Date.now()));
+    return () => window.clearTimeout(timer);
+  },[expiresAt,transport]);
   if(state.loading)return <PrivateNotice title="Opening your workspace…">Checking the current private session.</PrivateNotice>;
   if(!state.session)return <PrivateNotice title="Sign in to continue.">This route needs your current ReconRail session. <Link to="/sign-in">Go to sign in</Link>.</PrivateNotice>;
   return <PrivateSession.Provider value={state.session}>{children}</PrivateSession.Provider>;
 }
 function PrivateNotice({title,children}:{title:string;children:ReactNode}){return <section className={styles.page}><p className={styles.eyebrow}>Private workspace</p><h1 tabIndex={-1}>{title}</h1><p className={styles.lead}>{children}</p></section>;}
-function useSession(){const value=useContext(PrivateSession);if(!value)throw new Error('PRIVATE_SESSION_REQUIRED');return value;}
+export function useSession(){const value=useContext(PrivateSession);if(!value)throw new Error('PRIVATE_SESSION_REQUIRED');return value;}
 
 export function CasesHome({api}:{api:CaseTransport}){
   const session=useSession();const [state,setState]=useState<'ACTIVE'|'ARCHIVED'>('ACTIVE');const [cursor,setCursor]=useState<string>();const [trail,setTrail]=useState<string[]>([]);

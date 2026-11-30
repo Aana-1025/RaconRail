@@ -39,6 +39,45 @@ class RunJdbcIT {
     private static String required(String name){String v=System.getenv(name);if(v==null||v.isBlank())throw new IllegalStateException(name);return v;}
     private static String hex(int seed){return String.format("%064x",seed);}
     private static byte[] sha(byte[] value){try{return MessageDigest.getInstance("SHA-256").digest(value);}catch(GeneralSecurityException e){throw new IllegalStateException(e);}}
+    @Test void findingsRejectOwnedPrivateBatchesAndStalePrincipals() {
+        Fixture fixture = seed(13);
+        var task = Tasks.oneTime("rr-analysis-run-v1", RunWork.class).execute((instance, context) -> {});
+        var client = SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(controlSource), task)
+                .tableName("rr_internal.scheduled_tasks").serializer(new WorkSerializer()).build();
+        var transactions = new DataSourceTransactionManager(controlSource);
+        var service = new RunService(control, transactions, CLOCK, new RunSchedulerProducer(client, task));
+        var findings = new FindingService(control, transactions, CLOCK, null);
+        UUID runId = UUID.fromString(service.start(fixture.principal(), fixture.caseId(),
+                "rr13_private_output_01", request(fixture)).view().id());
+        var query = new org.springframework.util.LinkedMultiValueMap<String, String>();
+        assertEquals("result_not_published", assertThrows(RunProblem.class,
+                () -> findings.list(fixture.principal(), fixture.caseId(), runId, query)).code());
+
+        var workerTransactions = new DataSourceTransactionManager(workerSource);
+        var results = new ResultExecutor(worker, workerTransactions, CLOCK, boundary -> {
+            if (!"batch".equals(boundary)) return;
+            var privateIds = owner.queryForList("SELECT finding_id FROM rr.finding WHERE run_id=?",
+                    UUID.class, runId);
+            assertEquals(3, privateIds.size());
+            assertEquals("result_not_published", assertThrows(RunProblem.class,
+                    () -> findings.detail(fixture.principal(), fixture.caseId(), runId, privateIds.getFirst())).code());
+            int visible = new TransactionTemplate(transactions).execute(status -> {
+                control.queryForObject("SELECT set_config('rr.workspace_id',?,true)", String.class,
+                        fixture.workspaceId().toString());
+                return control.queryForObject("SELECT count(*) FROM rr.finding WHERE run_id=?", Integer.class, runId);
+            });
+            assertEquals(0, visible);
+        });
+        new RunWorker(worker, workerTransactions, CLOCK, runtime, results)
+                .execute(new RunWork(1, fixture.workspaceId(), fixture.caseId(), runId, 1, 1));
+        assertEquals(3, findings.list(fixture.principal(), fixture.caseId(), runId, query).items().size());
+        var stale = new AppPrincipal(fixture.accountId(), fixture.workspaceId(), 2,
+                Instant.EPOCH, Instant.EPOCH, Instant.EPOCH);
+        assertEquals("not_found", assertThrows(RunProblem.class,
+                () -> findings.list(stale, fixture.caseId(), runId, query)).code());
+        owner.update("DELETE FROM rr_internal.scheduled_tasks WHERE task_name='rr-analysis-run-v1' AND task_instance=?", runId.toString());
+    }
+
     private static final class SimulatedCrash extends RuntimeException{SimulatedCrash(){super("simulated crash",null,false,false);}}
     private static final class WorkSerializer implements Serializer{public byte[] serialize(Object value){RunWork w=(RunWork)value;ByteBuffer b=ByteBuffer.allocate(65);b.put((byte)1).putLong(w.workspaceId().getMostSignificantBits()).putLong(w.workspaceId().getLeastSignificantBits()).putLong(w.caseId().getMostSignificantBits()).putLong(w.caseId().getLeastSignificantBits()).putLong(w.runId().getMostSignificantBits()).putLong(w.runId().getLeastSignificantBits()).putLong(w.accountGeneration()).putLong(w.caseGeneration());return b.array();}public <T>T deserialize(Class<T> type,byte[] bytes){if(type!=RunWork.class||bytes.length!=65)throw new IllegalArgumentException();ByteBuffer b=ByteBuffer.wrap(bytes);int version=Byte.toUnsignedInt(b.get());RunWork work=new RunWork(version,new UUID(b.getLong(),b.getLong()),new UUID(b.getLong(),b.getLong()),new UUID(b.getLong(),b.getLong()),b.getLong(),b.getLong());return type.cast(work);}}
 }
