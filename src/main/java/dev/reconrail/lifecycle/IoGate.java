@@ -6,6 +6,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Supplier;
 
 /**
  * Process-local admission and drain barrier. The database remains the durable authority.
@@ -21,12 +22,17 @@ public final class IoGate {
 
     @FunctionalInterface
     public interface CheckedAction { void run() throws Exception; }
+    @FunctionalInterface
+    public interface CheckedSupplier<T> { T get() throws Exception; }
 
     private record AccountKey(UUID id, long generation) { }
+    private record Aggregate(long revision, int pending) { }
+    private static final Aggregate NO_DENIALS = new Aggregate(0, 0);
 
     private final ReentrantReadWriteLock[] stripes = new ReentrantReadWriteLock[STRIPES];
     private final ConcurrentHashMap<AccountKey, AtomicReference<State>> accounts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<AuthorityScope, AtomicReference<State>> resources = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<AccountKey, Aggregate> aggregates = new ConcurrentHashMap<>();
 
     public IoGate() {
         for (int i = 0; i < stripes.length; i++) stripes[i] = new ReentrantReadWriteLock(true);
@@ -37,6 +43,10 @@ public final class IoGate {
     }
 
     public void withShared(AuthorityScope scope, Duration wait, CheckedAction action) throws Exception {
+        callShared(scope, wait, () -> { action.run(); return null; });
+    }
+
+    public <T> T callShared(AuthorityScope scope, Duration wait, CheckedSupplier<T> action) throws Exception {
         requirePositive(wait);
         var stripe = stripe(scope.accountId());
         var read = stripe.readLock();
@@ -44,11 +54,25 @@ public final class IoGate {
             throw new AdmissionTimeoutException();
         }
         try {
-            requireActive(accountState(scope));
-            if (scope.kind() == AuthorityScope.Kind.CASE) requireActive(resourceState(scope));
-            action.run();
+            requireActive(accounts.get(accountKey(scope)));
+            if (scope.kind() == AuthorityScope.Kind.CASE) requireActive(resources.get(scope));
+            return action.get();
         } finally {
             read.unlock();
+        }
+    }
+
+    /** Caller executes a bounded transaction whose own predicates enforce durable authority. */
+    public <T> T transaction(AuthorityScope scope, Supplier<T> commit) {
+        try {
+            return callShared(scope, ORDINARY_WAIT, commit::get);
+        } catch (RuntimeException failure) {
+            throw failure;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AdmissionTimeoutException();
+        } catch (Exception impossible) {
+            throw new IllegalStateException(impossible);
         }
     }
 
@@ -64,8 +88,16 @@ public final class IoGate {
         var stripe = stripe(scope.accountId());
         if (stripe.getReadHoldCount() != 0) throw new IllegalStateException("READ_TO_WRITE_UPGRADE_FORBIDDEN");
         var state = denialState(scope);
-        state.compareAndSet(State.ACTIVE, State.DRAINING);
-        if (state.get() == State.ACTIVE) throw new IllegalStateException("DENIAL_STATE_RACE");
+        synchronized (state) {
+            if (state.get() == State.ACTIVE) {
+                if (scope.kind() == AuthorityScope.Kind.CASE)
+                    aggregates.compute(accountKey(scope), (key, existing) -> {
+                        var aggregate = existing == null ? NO_DENIALS : existing;
+                        return new Aggregate(Math.addExact(aggregate.revision(), 1), Math.addExact(aggregate.pending(), 1));
+                    });
+                state.set(State.DRAINING);
+            }
+        }
         var write = stripe.writeLock();
         if (!write.tryLock(wait.toNanos(), TimeUnit.NANOSECONDS)) return DrainResult.PENDING;
         try {
@@ -89,7 +121,9 @@ public final class IoGate {
         if (!write.tryLock(wait.toNanos(), TimeUnit.NANOSECONDS)) return false;
         try {
             action.run();
-            state.set(State.FENCED);
+            if (state.getAndSet(State.FENCED) != State.FENCED && scope.kind() == AuthorityScope.Kind.CASE)
+                aggregates.computeIfPresent(accountKey(scope), (key, aggregate) ->
+                    new Aggregate(aggregate.revision(), aggregate.pending() - 1));
             return true;
         } finally {
             write.unlock();
@@ -97,8 +131,20 @@ public final class IoGate {
     }
 
     boolean locallyDenied(AuthorityScope scope) {
-        return accountState(scope).get() != State.ACTIVE
-                || (scope.kind() == AuthorityScope.Kind.CASE && resourceState(scope).get() != State.ACTIVE);
+        return !isActive(accounts.get(accountKey(scope)))
+                || (scope.kind() == AuthorityScope.Kind.CASE && !isActive(resources.get(scope)));
+    }
+
+    /** Capture before retrieving a response that can contain arbitrary case data. */
+    public long aggregateRevision(AuthorityScope scope) {
+        if (scope.kind() != AuthorityScope.Kind.ACCOUNT) throw new IllegalArgumentException("ACCOUNT_SCOPE_REQUIRED");
+        var aggregate = aggregates.getOrDefault(accountKey(scope), NO_DENIALS);
+        if (aggregate.pending() != 0) throw new AuthorityDeniedException();
+        return aggregate.revision();
+    }
+
+    public void requireAggregateRevision(AuthorityScope scope, long revision) {
+        if (aggregateRevision(scope) != revision) throw new AuthorityDeniedException();
     }
 
     int stripeIndex(UUID accountId) {
@@ -117,8 +163,9 @@ public final class IoGate {
         return scope.kind() == AuthorityScope.Kind.ACCOUNT ? accountState(scope) : resourceState(scope);
     }
     private static void requireActive(AtomicReference<State> state) {
-        if (state.get() != State.ACTIVE) throw new AuthorityDeniedException();
+        if (!isActive(state)) throw new AuthorityDeniedException();
     }
+    private static boolean isActive(AtomicReference<State> state) { return state == null || state.get() == State.ACTIVE; }
     private static void requirePositive(Duration duration) {
         if (duration == null || duration.isZero() || duration.isNegative()) {
             throw new IllegalArgumentException("POSITIVE_WAIT_REQUIRED");

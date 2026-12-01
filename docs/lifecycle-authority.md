@@ -14,6 +14,10 @@ The local gate is coordination, not durable truth. Durable state is rechecked th
 
 The one-second I/O budget can detect a blocking write that returned late, but Java blocking Servlet I/O cannot preempt that call or recall bytes already accepted by the container or peer. Later chunks are denied. Callers needing preemptible writes must use a separately verified asynchronous adapter.
 
+The authenticated MVC chain wraps private API responses after Spring Security authorization. Direct case routes resolve current case generation using the account and workspace from the principal. Collections and command responses capture an account-wide stamp before retrieving data. Case denial invalidates prior stamps and keeps case-containing aggregate output closed until the pending case fence commits. An uncommitted response that loses authority is discarded, including its resource headers.
+
+Intake creation and staged file writes share this process gate. A staging write emits at most 64 KiB with an authority check before the write. The multipart input stream can wait outside the gate. Case and run commands and worker persistence take the gate around their database transactions and still verify durable scope and execution identity. A committed denial and an eventual cleanup still require the journal, startup replay and verified quiescence.
+
 ## Denial order
 
 The local protocol is:

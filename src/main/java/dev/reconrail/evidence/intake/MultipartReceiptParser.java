@@ -15,8 +15,9 @@ final class MultipartReceiptParser {
     private static final Pattern DISPOSITION=Pattern.compile("^form-data;\\s*name=\\\"(provider|application)\\\"(?:;\\s*filename=\\\"[^\\\"\\r\\n]{0,255}\\\")?$",Pattern.CASE_INSENSITIVE);
     record Part(Path path,long bytes,String sha256) {}
     record Pair(Part provider,Part application) {long bytes(){return provider.bytes()+application.bytes();}}
+    @FunctionalInterface interface PartSink { OutputStream open(Path target) throws IOException; }
 
-    Pair parse(InputStream body,String contentType,Path directory) throws IOException {
+    Pair parse(InputStream body,String contentType,Path directory,PartSink sink) throws IOException {
         String boundary=boundary(contentType);byte[] first=("--"+boundary+"\r\n").getBytes(StandardCharsets.US_ASCII);
         var in=new LimitedInputStream(new BufferedInputStream(body,64*1024),REQUEST_LIMIT);
         expect(in,first);Map<String,Part> parts=new HashMap<>();boolean done=false;
@@ -26,7 +27,7 @@ final class MultipartReceiptParser {
             Matcher match=DISPOSITION.matcher(disposition);if(!match.matches())throw IntakeProblem.invalid();String role=match.group(1).toLowerCase(Locale.ROOT);
             if(parts.containsKey(role)||parts.size()>=2)throw IntakeProblem.invalid();
             Path target=directory.resolve(role+".json");MessageDigest digest=sha256();long bytes;
-            try(var raw=Files.newOutputStream(target,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);var out=new DigestOutputStream(new LimitedOutputStream(raw,FILE_LIMIT),digest)){
+            try(var raw=sink.open(target);var out=new DigestOutputStream(new LimitedOutputStream(raw,FILE_LIMIT),digest)){
                 bytes=copyUntil(in,out,("\r\n--"+boundary).getBytes(StandardCharsets.US_ASCII));
             } catch(RuntimeException|IOException error){Files.deleteIfExists(target);throw error;}
             if(bytes==0)throw IntakeProblem.invalid();parts.put(role,new Part(target,bytes,HexFormat.of().formatHex(digest.digest())));

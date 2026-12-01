@@ -2,6 +2,10 @@ package dev.reconrail.evidence.intake;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import dev.reconrail.access.AppPrincipal;
+import dev.reconrail.lifecycle.AuthorityScope;
+import dev.reconrail.lifecycle.IoGate;
+import dev.reconrail.lifecycle.JdbcAuthorityProbe;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
@@ -29,19 +33,31 @@ final class IntakeService {
 
     static final long RESERVED_PAIR_BYTES=20L*1024*1024;
     private final JdbcTemplate jdbc;private final TransactionTemplate transaction;private final Clock clock;private final StagingStore staging;private final IntakeSchedulerProducer scheduler;
-    IntakeService(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") PlatformTransactionManager manager,Clock clock,StagingStore staging,IntakeSchedulerProducer scheduler){this.jdbc=jdbc;this.clock=clock;this.staging=staging;this.scheduler=scheduler;transaction=new TransactionTemplate(manager);transaction.setTimeout(5);}
+    private final IoGate gate;
+    private final JdbcAuthorityProbe authority;
+    IntakeService(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") PlatformTransactionManager manager,Clock clock,StagingStore staging,IntakeSchedulerProducer scheduler,IoGate gate,JdbcAuthorityProbe authority){this.jdbc=jdbc;this.clock=clock;this.staging=staging;this.scheduler=scheduler;this.gate=gate;this.authority=authority;transaction=new TransactionTemplate(manager);transaction.setTimeout(5);}
 
     Receipt receive(AppPrincipal principal,UUID caseId,String key,String providerDigest,String applicationDigest,String contentType,String contentEncoding,Long contentLength,InputStream body){
         commandKey(key);digest(providerDigest);digest(applicationDigest);if(contentEncoding!=null&&!contentEncoding.isBlank()&&!"identity".equalsIgnoreCase(contentEncoding))throw IntakeProblem.invalid();if(contentLength!=null&&(contentLength<0||contentLength>MultipartReceiptParser.REQUEST_LIMIT))throw IntakeProblem.tooLarge();
-        byte[] fingerprint=fingerprint(principal,caseId,providerDigest,applicationDigest);Reservation reservation=transaction.execute(s->reserve(principal,caseId,key,fingerprint,providerDigest,applicationDigest));
+        AuthorityScope scope;
+        try{scope=authority.ownedCase(principal.accountId(),principal.generation(),principal.workspaceId(),caseId);}
+        catch(JdbcAuthorityProbe.NotCurrent stale){throw IntakeProblem.notFound();}
+        catch(IOException failure){throw IntakeProblem.unavailable(failure);}
+        byte[] fingerprint=fingerprint(principal,caseId,providerDigest,applicationDigest);
+        Reservation reservation;
+        try{reservation=gate.transaction(scope,()->transaction.execute(s->reserve(principal,caseId,key,fingerprint,providerDigest,applicationDigest)));}
+        catch(IoGate.AuthorityDeniedException|IoGate.AdmissionTimeoutException denied){throw IntakeProblem.unavailable(denied);}
         if(reservation.replay()!=null)return new Receipt(reservation.replay(),true);
         MultipartReceiptParser.Pair pair;
-        try{pair=staging.receive(reservation.handle(),body,contentType).pair();}
+        try{
+            if(reservation.caseGeneration()!=scope.resourceGeneration())throw IntakeProblem.notFound();
+            pair=staging.receive(scope,reservation.handle(),body,contentType).pair();
+        }
         catch(RuntimeException failure){fail(principal,reservation.intakeId(),reservation.handle(),"RECEIPT_FAILED",0,RESERVED_PAIR_BYTES);throw failure;}
         if(!MessageDigest.isEqual(pair.provider().sha256().getBytes(StandardCharsets.US_ASCII),providerDigest.getBytes(StandardCharsets.US_ASCII))||!MessageDigest.isEqual(pair.application().sha256().getBytes(StandardCharsets.US_ASCII),applicationDigest.getBytes(StandardCharsets.US_ASCII))){
             fail(principal,reservation.intakeId(),reservation.handle(),"DIGEST_MISMATCH",pair.bytes(),RESERVED_PAIR_BYTES);return new Receipt(detail(principal,caseId,reservation.intakeId()),false);
         }
-        try{return new Receipt(transaction.execute(s->pending(principal,caseId,reservation,pair.bytes())),false);}
+        try{return new Receipt(gate.transaction(scope,()->transaction.execute(s->pending(principal,caseId,reservation,pair.bytes()))),false);}
         catch(RuntimeException failure){fail(principal,reservation.intakeId(),reservation.handle(),"DISPATCH_FAILED",pair.bytes(),RESERVED_PAIR_BYTES);throw IntakeProblem.unavailable(failure);}
     }
 

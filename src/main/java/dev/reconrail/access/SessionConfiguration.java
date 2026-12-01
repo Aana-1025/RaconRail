@@ -1,5 +1,7 @@
 package dev.reconrail.access;
 
+import dev.reconrail.lifecycle.IoGate;
+import dev.reconrail.lifecycle.JdbcAuthorityProbe;
 import org.springframework.context.annotation.*;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.env.Environment;
@@ -30,6 +32,9 @@ public class SessionConfiguration {
     }
     @Bean @Primary JdbcTemplate accessJdbc(@Qualifier("controlDataSource") DataSource dataSource){return new JdbcTemplate(dataSource);}
     @Bean @Primary DataSourceTransactionManager accessTransactions(@Qualifier("controlDataSource") DataSource dataSource){return new DataSourceTransactionManager(dataSource);}
+    @Bean IoGate lifecycleIoGate(){return new IoGate();}
+    @Bean JdbcAuthorityProbe lifecycleAuthority(@Qualifier("accessJdbc") JdbcTemplate jdbc,
+        @Qualifier("accessTransactions") DataSourceTransactionManager manager){return new JdbcAuthorityProbe(jdbc, manager);}
     @Bean AccountBinder accountBinder(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") DataSourceTransactionManager manager){return new AccountBinder(jdbc,manager);}
     @Bean(destroyMethod="close") BoundedJdbcSessions sessionRepository(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") DataSourceTransactionManager manager,Clock clock){
         var sessions=new BoundedJdbcSessions(jdbc,manager,new SessionAttributeCodec(SessionEnvelope.ephemeral()),clock);

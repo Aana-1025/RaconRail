@@ -5,6 +5,7 @@ import static dev.reconrail.investigations.domain.ComparisonModel.*;
 import dev.reconrail.evidence.codec.*;
 import dev.reconrail.investigations.EvidenceComparison;
 import dev.reconrail.investigations.domain.QualifiedEvaluator;
+import dev.reconrail.lifecycle.IoGate;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.security.*;
@@ -27,16 +28,25 @@ final class ResultExecutor implements RunAttemptExecutor {
     private final TransactionTemplate tx;
     private final Clock clock;
     private final FailureProbe failures;
+    private final IoGate lifecycle;
     private final QualifiedEvaluator evaluator=new QualifiedEvaluator();
 
-    @Autowired ResultExecutor(@Qualifier("workerJdbc")JdbcTemplate jdbc,@Qualifier("workerTransactions")PlatformTransactionManager manager,Clock clock){this(jdbc,manager,clock,ignored->{});}
-    ResultExecutor(JdbcTemplate jdbc,PlatformTransactionManager manager,Clock clock,FailureProbe failures){this.jdbc=jdbc;this.clock=clock;this.failures=failures;this.tx=new TransactionTemplate(manager);this.tx.setTimeout(5);}
+    @Autowired ResultExecutor(@Qualifier("workerJdbc")JdbcTemplate jdbc,@Qualifier("workerTransactions")PlatformTransactionManager manager,Clock clock,IoGate lifecycle){this(jdbc,manager,clock,lifecycle,ignored->{});}
+    ResultExecutor(JdbcTemplate jdbc,PlatformTransactionManager manager,Clock clock,IoGate lifecycle,FailureProbe failures){this.jdbc=jdbc;this.clock=clock;this.lifecycle=lifecycle;this.failures=failures;this.tx=new TransactionTemplate(manager);this.tx.setTimeout(5);}
 
     @Override public void execute(RunWorker.Claim claim){
         FrozenInput frozen=load(claim);Result result=evaluator.evaluate(frozen);Instant created=clock.instant().truncatedTo(ChronoUnit.MICROS);
         List<OutputRow> rows=new ArrayList<>();for(Finding finding:result.findings())rows.add(row(claim,finding,created));
-        initialize(claim,created);failures.reached("manifest");for(int from=0;from<rows.size();from+=BATCH_SIZE){write(claim,rows.subList(from,Math.min(rows.size(),from+BATCH_SIZE)));failures.reached("batch");}
-        publish(claim,result,rows,created);failures.reached("published");
+        commit(claim,()->initialize(claim,created));failures.reached("manifest");
+        for(int from=0;from<rows.size();from+=BATCH_SIZE){
+            var batch=rows.subList(from,Math.min(rows.size(),from+BATCH_SIZE));
+            commit(claim,()->write(claim,batch));failures.reached("batch");
+        }
+        commit(claim,()->publish(claim,result,rows,created));failures.reached("published");
+    }
+
+    private void commit(RunWorker.Claim claim,Runnable action){
+        lifecycle.transaction(claim.authority(),()->{action.run();return null;});
     }
 
     @Override public boolean cleanup(RunWorker.Claim claim){

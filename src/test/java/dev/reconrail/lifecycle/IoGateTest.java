@@ -78,4 +78,21 @@ class IoGateTest {
         var gate = new IoGate(); var scope = account(1);
         assertThrows(IllegalStateException.class, () -> gate.withShared(scope, () -> gate.prepareDeny(scope)));
     }
+
+    @Test void aggregateSnapshotsStayStaleAfterOverlappingCaseFences() throws Exception {
+        var gate=new IoGate();
+        var first=caseScope(UUID.randomUUID());
+        var second=caseScope(UUID.randomUUID());
+        long before=gate.aggregateRevision(account(1));
+        gate.prepareDeny(first);
+        gate.prepareDeny(first);
+        gate.prepareDeny(second);
+        assertThrows(IoGate.AuthorityDeniedException.class,()->gate.aggregateRevision(account(1)));
+        assertTrue(gate.fence(first,Duration.ofSeconds(1),()->{}));
+        assertTrue(gate.fence(first,Duration.ofSeconds(1),()->{}));
+        assertThrows(IoGate.AuthorityDeniedException.class,()->gate.aggregateRevision(account(1)));
+        assertTrue(gate.fence(second,Duration.ofSeconds(1),()->{}));
+        assertThrows(IoGate.AuthorityDeniedException.class,()->gate.requireAggregateRevision(account(1),before));
+        gate.requireAggregateRevision(account(1),gate.aggregateRevision(account(1)));
+    }
 }

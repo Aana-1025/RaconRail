@@ -1,6 +1,10 @@
 package dev.reconrail.evidence.intake;
 
 import dev.reconrail.evidence.codec.*;
+import dev.reconrail.lifecycle.AuthorityScope;
+import dev.reconrail.lifecycle.IoGate;
+import dev.reconrail.lifecycle.JdbcAuthorityProbe;
+import java.io.IOException;
 import java.math.*;
 import java.security.*;
 import java.sql.Timestamp;
@@ -21,11 +25,17 @@ final class ValidationWorker {
     private record Receipt(UUID handle,String state,long bytes,byte[] providerDigest,byte[] applicationDigest,Map<String,Object> providerNamespace,Map<String,Object> applicationNamespace) {}
     private record Accepted(UUID inputId,long charge) {}
     private final JdbcTemplate jdbc;private final TransactionTemplate transaction;private final Clock clock;private final StagingStore staging;
-    ValidationWorker(@Qualifier("workerJdbc")JdbcTemplate jdbc,@Qualifier("workerTransactions")PlatformTransactionManager manager,Clock clock,StagingStore staging){this.jdbc=jdbc;this.clock=clock;this.staging=staging;transaction=new TransactionTemplate(manager);transaction.setTimeout(5);}
+    private final IoGate gate;
+    private final JdbcAuthorityProbe authority;
+    ValidationWorker(@Qualifier("workerJdbc")JdbcTemplate jdbc,@Qualifier("workerTransactions")PlatformTransactionManager manager,Clock clock,StagingStore staging,IoGate gate){this.jdbc=jdbc;this.clock=clock;this.staging=staging;this.gate=gate;this.authority=new JdbcAuthorityProbe(jdbc,manager);transaction=new TransactionTemplate(manager);transaction.setTimeout(5);}
 
     void execute(IntakeWork work){
-        Receipt receipt=transaction.execute(s->claim(work));if(receipt==null)return;
-        if("VALIDATED".equals(receipt.state())){cleanupAccepted(work,receipt);return;}
+        AuthorityScope scope;
+        try{scope=authority.scheduledCase(work.workspaceId(),work.caseId(),work.accountGeneration(),work.caseGeneration());}
+        catch(JdbcAuthorityProbe.NotCurrent stale){return;}
+        catch(IOException failure){throw new IllegalStateException("VALIDATION_AUTHORITY_UNAVAILABLE",failure);}
+        Receipt receipt=gate.transaction(scope,()->transaction.execute(s->claim(work)));if(receipt==null)return;
+        if("VALIDATED".equals(receipt.state())){cleanupAccepted(scope,work,receipt);return;}
         if("REJECTED".equals(receipt.state())||"LOST".equals(receipt.state())){cleanupTerminal(work,receipt);return;}
         byte[] provider,application;long started=System.nanoTime();
         try{provider=staging.read(receipt.handle(),"provider");application=staging.read(receipt.handle(),"application");}
@@ -34,7 +44,9 @@ final class ValidationWorker {
         EvidencePair.Pair pair;
         try{pair=EvidencePair.validate(provider,application,receipt.providerNamespace(),receipt.applicationNamespace());}
         catch(EvidenceException invalid){reject(work,receipt,"INVALID_EVIDENCE");return;}
-        long elapsed=Math.max(0,(System.nanoTime()-started)/1_000_000L);Accepted accepted=transaction.execute(s->accept(work,receipt,pair,provider,application,elapsed));if(accepted.inputId()==null)cleanupTerminal(work,receipt);else cleanupAccepted(work,receipt);
+        long elapsed=Math.max(0,(System.nanoTime()-started)/1_000_000L);
+        Accepted accepted=gate.transaction(scope,()->transaction.execute(s->accept(work,receipt,pair,provider,application,elapsed)));
+        if(accepted.inputId()==null)cleanupTerminal(work,receipt);else cleanupAccepted(scope,work,receipt);
     }
 
     private Receipt claim(IntakeWork work){
@@ -66,7 +78,21 @@ final class ValidationWorker {
     }
 
     private void reject(IntakeWork work,Receipt receipt,String code){transaction.executeWithoutResult(s->{limits();scope(work.workspaceId());jdbc.update("UPDATE rr.intake SET state='REJECTED',last_error_code=?,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=? AND state IN ('VALIDATION_PENDING','VALIDATING')",code,Timestamp.from(now()),work.workspaceId(),work.caseId(),work.intakeId());});cleanupTerminal(work,receipt);}
-    private void cleanupAccepted(IntakeWork work,Receipt receipt){if(!staging.delete(receipt.handle()))throw new IllegalStateException("STAGING_CLEANUP_FAILED");transaction.executeWithoutResult(s->{limits();scope(work.workspaceId());release(work,"VALIDATED","ACCEPTED");});}
+    private void cleanupAccepted(AuthorityScope authorityScope,IntakeWork work,Receipt receipt){
+        if(!staging.delete(receipt.handle()))throw new IllegalStateException("STAGING_CLEANUP_FAILED");
+        gate.transaction(authorityScope,()->transaction.execute(s->{
+            limits();scope(work.workspaceId());
+            var current=jdbc.queryForList("""
+                SELECT a.account_id
+                FROM rr.account a JOIN rr.workspace w USING(account_id) JOIN rr.case_record c USING(workspace_id)
+                WHERE a.account_id=? AND a.generation=? AND a.state='ACTIVE' AND w.workspace_id=? AND c.case_id=?
+                    AND c.generation=? AND c.state='ACTIVE'
+                FOR SHARE OF a,c
+                """,authorityScope.accountId(),work.accountGeneration(),work.workspaceId(),work.caseId(),work.caseGeneration());
+            if(current.size()!=1)throw new IllegalStateException("INTAKE_AUTHORITY_CHANGED");
+            release(work,"VALIDATED","ACCEPTED");return null;
+        }));
+    }
     private void cleanupTerminal(IntakeWork work,Receipt receipt){if(!staging.delete(receipt.handle()))throw new IllegalStateException("STAGING_CLEANUP_FAILED");transaction.executeWithoutResult(s->{limits();scope(work.workspaceId());release(work,null,null);});}
     private void release(IntakeWork work,String required,String next){var rows=jdbc.queryForList("SELECT state,received_bytes,slot_held FROM rr.intake WHERE workspace_id=? AND case_id=? AND intake_id=? FOR UPDATE",work.workspaceId(),work.caseId(),work.intakeId());if(rows.size()!=1||!Boolean.TRUE.equals(rows.getFirst().get("slot_held")))return;String state=(String)rows.getFirst().get("state");if(required!=null&&!required.equals(state))return;long bytes=((Number)rows.getFirst().get("received_bytes")).longValue();String target=next==null?state:next;jdbc.update("UPDATE rr.intake SET state=?,slot_held=false,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=?",target,Timestamp.from(now()),work.workspaceId(),work.caseId(),work.intakeId());if(jdbc.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs-1,staged_bytes=staged_bytes-?,updated_at=?,row_version=row_version+1 WHERE singleton=1 AND staged_pairs>0 AND staged_bytes>=?",bytes,Timestamp.from(now()),bytes)!=1)throw new IllegalStateException("ADMISSION_RECONCILIATION_FAILED");}
 

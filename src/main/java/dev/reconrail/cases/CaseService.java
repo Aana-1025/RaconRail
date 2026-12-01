@@ -1,6 +1,10 @@
 package dev.reconrail.cases;
 
 import dev.reconrail.access.AppPrincipal;
+import dev.reconrail.lifecycle.AuthorityScope;
+import dev.reconrail.lifecycle.IoGate;
+import dev.reconrail.lifecycle.JdbcAuthorityProbe;
+import java.io.IOException;
 import java.security.MessageDigest;
 import java.sql.Timestamp;
 import java.time.*;
@@ -36,14 +40,22 @@ final class CaseService {
     private final TransactionTemplate transaction;
     private final Clock clock;
     private final CaseCursor cursors;
+    private final IoGate gate;
+    private final JdbcAuthorityProbe authority;
 
-    CaseService(JdbcTemplate jdbc, PlatformTransactionManager manager, Clock clock) {
+    CaseService(JdbcTemplate jdbc, PlatformTransactionManager manager, Clock clock, IoGate gate) {
         this.jdbc=jdbc;this.clock=clock;this.cursors=new CaseCursor(clock);this.transaction=new TransactionTemplate(manager);this.transaction.setTimeout(5);
+        this.gate=gate;this.authority=new JdbcAuthorityProbe(jdbc,manager);
     }
 
     Created create(AppPrincipal principal,String key,CaseJson.Create input) {
         commandKey(key);byte[] fingerprint=CaseFingerprint.create(principal,input);
-        return transaction.execute(status->createTx(principal,key,input,fingerprint));
+        try {
+            return gate.transaction(AuthorityScope.account(principal.accountId(),principal.generation()),
+                ()->transaction.execute(status->createTx(principal,key,input,fingerprint)));
+        } catch (IoGate.AuthorityDeniedException | IoGate.AdmissionTimeoutException denied) {
+            throw CaseProblem.unavailable();
+        }
     }
 
     private Created createTx(AppPrincipal principal,String key,CaseJson.Create input,byte[] fingerprint) {
@@ -97,16 +109,22 @@ final class CaseService {
 
     Patched patch(AppPrincipal principal, UUID caseId, String key, List<String> tags, byte[] body) {
         try {
-            return transaction.execute(status -> patchTx(principal, caseId, key, tags, body));
-        } catch (DataAccessException | TransactionException failure) {
+            var scope=authority.ownedCase(principal.accountId(),principal.generation(),principal.workspaceId(),caseId);
+            return gate.transaction(scope,()->transaction.execute(status ->
+                patchTx(principal, caseId, scope.resourceGeneration(), key, tags, body)));
+        } catch (JdbcAuthorityProbe.NotCurrent stale) {
+            throw CaseProblem.notFound();
+        } catch (DataAccessException | TransactionException | IOException |
+                 IoGate.AuthorityDeniedException | IoGate.AdmissionTimeoutException failure) {
             throw CaseProblem.unavailable();
         }
     }
 
-    private Patched patchTx(AppPrincipal principal, UUID caseId, String key, List<String> tags, byte[] body) {
+    private Patched patchTx(AppPrincipal principal, UUID caseId, long expectedGeneration, String key, List<String> tags, byte[] body) {
         limits();
         setWorkspace(principal.workspaceId());
         var scoped = readCase(principal, caseId);
+        if (Long.parseLong(scoped.generation())!=expectedGeneration) throw CaseProblem.notFound();
         if (tags.isEmpty()) throw CaseProblem.precondition();
         if (tags.size() != 1 || !tags.getFirst().matches("\"[A-Za-z0-9_-]+\"")) throw CaseProblem.malformed();
         String tag = tags.getFirst();

@@ -20,6 +20,7 @@ public final class GatedServletOutputStream extends ServletOutputStream {
     private final AuthorityScope scope;
     private final AuthorityProbe probe;
     private final LongSupplier nanoTime;
+    private IOException failure;
 
     public GatedServletOutputStream(
             ServletOutputStream delegate, IoGate gate, AuthorityScope scope, AuthorityProbe probe) {
@@ -57,6 +58,16 @@ public final class GatedServletOutputStream extends ServletOutputStream {
     @FunctionalInterface private interface IoAction { void run() throws IOException; }
 
     private void authorize(IoAction output) throws IOException {
+        if (failure != null) throw new IOException("RESPONSE_WRITE_ALREADY_FAILED", failure);
+        try {
+            checkAndWrite(output);
+        } catch (IOException denied) {
+            failure = denied;
+            throw denied;
+        }
+    }
+
+    private void checkAndWrite(IoAction output) throws IOException {
         long started = nanoTime.getAsLong();
         try {
             gate.withShared(scope, () -> {
@@ -80,6 +91,8 @@ public final class GatedServletOutputStream extends ServletOutputStream {
             throw new IOException("RESPONSE_IO_BUDGET_EXCEEDED");
         }
     }
+
+    public IOException failure() { return failure; }
 
     @Override public boolean isReady() { return delegate.isReady(); }
     @Override public void setWriteListener(WriteListener listener) { delegate.setWriteListener(listener); }

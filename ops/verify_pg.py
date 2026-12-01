@@ -111,7 +111,7 @@ def main():
                     RR_TEST_JDBC_PASSWORD=password,RR_TEST_ACCOUNT_ID=account_id,
                     RR_TEST_WORKSPACE_ID=workspace_id,RR_TEST_CASE_ID=case_id)
                 args=wrapper+['--batch-mode','--settings','.mvn/settings.xml','-Dmaven.repo.local='+str(ROOT/'.local-tools/m2/repository'),
-                    '-DargLine=-Duser.timezone=UTC','-Dtest=GatedHttpIT,LifecycleJdbcIT','test']
+                    '-DargLine=-Duser.timezone=UTC','-Dtest=GatedHttpIT,LifecycleJdbcIT,PrivateResponseJdbcIT','test']
                 lifecycle=call(args,env=env,ok=False)
                 (evidence/'lifecycle-boundary-tests.log').write_text((lifecycle.stdout+lifecycle.stderr).replace(password,'[REDACTED]'),encoding='utf-8')
                 assert lifecycle.returncode==0,'Actual HTTP/JDBC lifecycle boundary tests failed; see local evidence'

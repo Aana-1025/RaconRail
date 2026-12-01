@@ -4,6 +4,9 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import dev.reconrail.access.AppPrincipal;
 import dev.reconrail.evidence.codec.*;
+import dev.reconrail.lifecycle.IoGate;
+import dev.reconrail.lifecycle.JdbcAuthorityProbe;
+import java.io.IOException;
 import java.security.*;import java.sql.Timestamp;import java.time.*;import java.time.temporal.ChronoUnit;import java.util.*;
 import org.springframework.beans.factory.annotation.Qualifier;import org.springframework.context.annotation.Profile;import org.springframework.jdbc.core.JdbcTemplate;import org.springframework.stereotype.Service;import org.springframework.transaction.PlatformTransactionManager;import org.springframework.transaction.support.TransactionTemplate;
 
@@ -31,9 +34,21 @@ final class RunService {
     record Created(View view,boolean replay){}
     private record InputRow(UUID id,long caseGeneration,String normalizer,String providerDigest,String applicationDigest,Map<String,Object> context,long validationMs,Map<String,Object> namespaces){}
     private final JdbcTemplate jdbc;private final TransactionTemplate transaction;private final Clock clock;private final RunCursor cursors;private final RunSchedulerProducer scheduler;
-    RunService(@Qualifier("accessJdbc")JdbcTemplate jdbc,@Qualifier("accessTransactions")PlatformTransactionManager manager,Clock clock,RunSchedulerProducer scheduler){this.jdbc=jdbc;this.clock=clock;this.scheduler=scheduler;this.cursors=new RunCursor(clock);this.transaction=new TransactionTemplate(manager);this.transaction.setTimeout(5);}
+    private final IoGate gate;
+    private final JdbcAuthorityProbe authority;
+    RunService(@Qualifier("accessJdbc")JdbcTemplate jdbc,@Qualifier("accessTransactions")PlatformTransactionManager manager,Clock clock,RunSchedulerProducer scheduler,IoGate gate){this.jdbc=jdbc;this.clock=clock;this.scheduler=scheduler;this.gate=gate;this.authority=new JdbcAuthorityProbe(jdbc,manager);this.cursors=new RunCursor(clock);this.transaction=new TransactionTemplate(manager);this.transaction.setTimeout(5);}
 
-    Created start(AppPrincipal p,UUID caseId,String key,RunJson.Start request){key(key);return transaction.execute(s->startTx(p,caseId,key,request));}
+    Created start(AppPrincipal p,UUID caseId,String key,RunJson.Start request){
+        key(key);
+        try {
+            var scope=authority.ownedCase(p.accountId(),p.generation(),p.workspaceId(),caseId);
+            return gate.transaction(scope,()->transaction.execute(s->startTx(p,caseId,key,request)));
+        } catch (JdbcAuthorityProbe.NotCurrent stale) {
+            throw RunProblem.notFound();
+        } catch (IOException | IoGate.AuthorityDeniedException | IoGate.AdmissionTimeoutException denied) {
+            throw RunProblem.unavailable();
+        }
+    }
     private Created startTx(AppPrincipal p,UUID caseId,String key,RunJson.Start request){
         limits();scope(p.workspaceId());Instant now=clock.instant().truncatedTo(ChronoUnit.MICROS);UUID run=UUID.randomUUID();
         byte[] fingerprint=fingerprint(p,caseId,request);int inserted=jdbc.update("INSERT INTO rr.command_effect(account_id,account_generation,action,client_key,fingerprint_version,fingerprint,effect_id,effect_kind,outcome_code,created_at) VALUES(?,?,'START_RUN',?, 'FingerprintV1',?,?,'RUN','QUEUED',?) ON CONFLICT(account_id,account_generation,action,client_key) DO NOTHING",p.accountId(),p.generation(),key,fingerprint,run,Timestamp.from(now));

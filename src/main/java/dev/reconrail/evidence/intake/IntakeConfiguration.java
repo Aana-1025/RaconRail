@@ -6,6 +6,8 @@ import com.github.kagkarlsson.scheduler.task.Task;
 import com.github.kagkarlsson.scheduler.task.helper.Tasks;
 import com.zaxxer.hikari.*;
 import dev.reconrail.investigations.run.*;
+import dev.reconrail.lifecycle.IoGate;
+import dev.reconrail.lifecycle.JdbcAuthorityProbe;
 import java.nio.file.Path;
 import java.time.Duration;
 import javax.sql.DataSource;
@@ -18,7 +20,7 @@ import org.springframework.jdbc.datasource.*;
 @Configuration
 @Profile("auth")
 class IntakeConfiguration {
-    @Bean StagingStore stagingStore(Environment e){long floor=Long.parseLong(required(e,"rr.intake.free-space-floor-bytes"));if(floor<0)throw new IllegalStateException("INVALID_INTAKE_CONFIGURATION");return new StagingStore(Path.of(required(e,"rr.intake.staging-root")),floor);}
+    @Bean StagingStore stagingStore(Environment e,IoGate gate,JdbcAuthorityProbe authority){long floor=Long.parseLong(required(e,"rr.intake.free-space-floor-bytes"));if(floor<0)throw new IllegalStateException("INVALID_INTAKE_CONFIGURATION");return new StagingStore(Path.of(required(e,"rr.intake.staging-root")),floor,gate,authority);}
     @Bean(name="workerDataSource",destroyMethod="close") HikariDataSource workerDataSource(Environment e){return pool(e,"rr.worker",4,"rr-worker");}
     @Bean(name="maintenanceDataSource",destroyMethod="close") HikariDataSource maintenanceDataSource(Environment e){return pool(e,"rr.maintenance",2,"rr-maintenance");}
     @Bean JdbcTemplate workerJdbc(@Qualifier("workerDataSource")DataSource source){return new JdbcTemplate(source);}

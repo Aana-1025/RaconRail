@@ -194,6 +194,9 @@
     },
     "fenced-output-integration": {
       "argv": ["{python}","ops/verify_fenced_output.py"]
+    },
+    "private-writer-integration": {
+      "argv": ["{python}","ops/verify_private_writers.py"]
     }
   },
   "task_suites": {
@@ -529,6 +532,11 @@
       }
     },
     "RR-16.1": {
+      "security": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","private-writer-integration"],
+        "scope": "Shared response, staging and transaction writer integration with disposable Keycloak, PostgreSQL and Chromium. No deletion acknowledgement, startup recovery or account closure."
+      },
       "pg": {
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","fenced-output-integration"],
