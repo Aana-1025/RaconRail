@@ -3,6 +3,8 @@ package dev.reconrail.lifecycle;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.github.kagkarlsson.scheduler.Scheduler;
+import dev.reconrail.access.AccountBinder;
+import dev.reconrail.access.AppPrincipal;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -253,24 +255,133 @@ class DeletionFenceJdbcIT {
         }
     }
 
-    @Test void accountFenceClearsOnlyItsOwnSessionsAndRetainsPendingOperation() throws Exception {
+    @Test void accountCleanupRotatesPastHeldCaseAndRetiresIdentityLast() throws Exception {
         var fixture = seed();
         var other = seed();
         var intent = fixture.accountIntent();
+        var child = fixture.caseIntent();
+        var childWork = new CleanupSchedule.Work(1, child.commandId(), 3);
+        var blockedCase = owner.queryForObject("SELECT case_id FROM rr.case_record WHERE workspace_id=? ORDER BY case_id LIMIT 1",
+            UUID.class, fixture.workspace());
+        var idleCase = blockedCase.equals(fixture.target()) ? fixture.sibling() : fixture.target();
+        var heldIntake = UUID.randomUUID();
+        var stagedHandle = UUID.randomUUID();
+        var stagedFile = Files.writeString(directory.resolve(stagedHandle.toString()), "synthetic account evidence");
+        long initialStagedBytes = owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class);
+        var issuer = "https://issuer.example.test";
+        var subject = UUID.randomUUID().toString();
+        owner.update("INSERT INTO rr.identity_binding(issuer,subject,account_id) VALUES(?,?,?)", issuer, subject, fixture.account());
+        owner.update("""
+            INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,
+                temporary_handle,received_bytes,slot_held,receipt_account_generation,receipt_case_generation,
+                staging_incarnation,staged_charge_bytes)
+            VALUES(?,?,?,'LOST',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,1,true,7,?,?,4096)
+            """, fixture.workspace(), blockedCase, heldIntake, stagedHandle,
+            blockedCase.equals(fixture.target()) ? 3L : 1L, UUID.randomUUID());
+        owner.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs+1,staged_bytes=staged_bytes+4096 WHERE singleton=1");
+        owner.update("""
+            INSERT INTO rr.command_effect(account_id,account_generation,action,client_key,fingerprint_version,
+                fingerprint,effect_id,effect_kind,outcome_code)
+            VALUES(?,7,'CREATE_CASE','account_orphan_effect','FingerprintV1',?,?,'CASE','CREATED')
+            """, fixture.account(), new byte[32], UUID.randomUUID());
+        var control = new PGSimpleDataSource();
+        control.setURL(System.getenv("RR_TEST_JDBC_URL"));
+        control.setUser(System.getenv("RR_TEST_JDBC_USER"));
+        control.setPassword(System.getenv("RR_TEST_JDBC_PASSWORD"));
+        var binder = new AccountBinder(new JdbcTemplate(control), new DataSourceTransactionManager(control));
+        AppPrincipal previous = binder.resolve(issuer, subject, REQUESTED, REQUESTED, null);
+        assertEquals(fixture.account(), previous.accountId());
         try (var journal = journal()) {
             var ownSession = seedSession(fixture.account() + ":7");
             var otherSession = seedSession(other.account() + ":7");
             var fence = new DeletionFence(maintenance, CLOCK, gate, journal);
+            assertEquals(DenialCoordinator.Status.FENCED, fence.deleteCase(child, 1).status());
             assertEquals(DenialCoordinator.Status.FENCED, fence.closeAccount(intent).status());
             var work = new CleanupSchedule.Work(1, intent.commandId(), 7);
-            var cleanup = cleanup();
+            var cleanup = new DeletionCleanup(new JdbcTemplate(maintenance.getDataSource()), maintenance, gate, () -> null, handle -> {
+                assertEquals(stagedHandle, handle);
+                try {
+                    Files.deleteIfExists(stagedFile);
+                    return Files.notExists(stagedFile);
+                } catch (IOException failure) {
+                    throw new AssertionError(failure);
+                }
+            });
             assertEquals(DeletionCleanup.Progress.ADVANCED, cleanup.step(work));
             assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr_internal.spring_session WHERE primary_id=?", Integer.class, ownSession));
             assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr_internal.spring_session_attributes WHERE session_primary_id=?", Integer.class, ownSession));
             assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr_internal.spring_session WHERE primary_id=?", Integer.class, otherSession));
             assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(childWork));
             assertEquals("CLEANING", phase(intent));
+            assertThrows(RuntimeException.class, () -> binder.resolve(issuer, subject, REQUESTED, REQUESTED, null));
+            assertEquals(DeletionCleanup.Progress.ADVANCED, cleanup.step(work));
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr.case_record WHERE case_id=?", Integer.class, idleCase));
+            assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr.case_record WHERE case_id=?", Integer.class, blockedCase));
+            assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr.identity_binding WHERE account_id=?", Integer.class, fixture.account()));
+            assertTrue(Files.exists(stagedFile));
+            // Supply the same-incarnation evidence to the isolated fixture before retry.
+            owner.update("UPDATE rr.intake SET staging_incarnation=? WHERE intake_id=?", gate.workIncarnation(), heldIntake);
+            drain(cleanup, work);
+            assertTrue(Files.notExists(stagedFile));
+            assertEquals(initialStagedBytes, owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class));
+            assertEquals("CLOSED", accountState(fixture));
+            assertEquals("ACTIVE_DATA_REMOVED", phase(intent));
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr.workspace WHERE account_id=?", Integer.class, fixture.account()));
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr.command_effect WHERE account_id=?", Integer.class, fixture.account()));
+            assertEquals("ACTIVE", accountState(other));
+            assertEquals(DeletionCleanup.Progress.COMPLETE, cleanup.step(childWork));
+            assertEquals("ACTIVE_DATA_REMOVED", phase(child));
+            assertEquals(DeletionCleanup.Progress.COMPLETE, cleanup.step(work));
+
+            assertThrows(IllegalArgumentException.class, () -> binder.resolve(issuer, subject, REQUESTED, REQUESTED, previous));
+            AppPrincipal registered = binder.resolve(issuer, subject, REQUESTED, REQUESTED, null);
+            assertNotEquals(previous.accountId(), registered.accountId());
+            assertNotEquals(previous.workspaceId(), registered.workspaceId());
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr.case_record WHERE workspace_id=?", Integer.class, registered.workspaceId()));
         }
+    }
+
+    @Test void parentKeepsAChildWithUnknownJournalOutcomeUntilItsOwnFenceConfirms() throws Exception {
+        var fixture = seed();
+        var child = fixture.caseIntent();
+        var account = fixture.accountIntent();
+        try (var journal = journal()) {
+            var failOnce = new AtomicBoolean(true);
+            var flaky = new IntentJournal() {
+                @Override public AppendReceipt putIntent(JournalIntent intent) throws IOException {
+                    if (intent.commandId().equals(child.commandId()) && failOnce.getAndSet(false)) {
+                        throw new IOException("TEST_CHILD_JOURNAL_UNKNOWN");
+                    }
+                    return journal.putIntent(intent);
+                }
+                @Override public Optional<JournalIntent> getIntent(UUID id) { return journal.getIntent(id); }
+                @Override public LocalBarrier readLocalBarrier() { return journal.readLocalBarrier(); }
+            };
+            var fence = new DeletionFence(maintenance, CLOCK, gate, flaky);
+            assertEquals(DenialCoordinator.Status.JOURNAL_UNKNOWN, fence.deleteCase(child, 1).status());
+            assertEquals(DenialCoordinator.Status.FENCED, fence.closeAccount(account).status());
+            var work = new CleanupSchedule.Work(1, account.commandId(), 7);
+            var cleanup = cleanup();
+            assertEquals(DeletionCleanup.Progress.ADVANCED, cleanup.step(work));
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+            assertEquals("DENY_PENDING", caseState(fixture));
+            assertEquals("PREPARING", phase(child));
+            assertEquals("CLOSING", accountState(fixture));
+
+            assertEquals(DenialCoordinator.Status.FENCED, fence.deleteCase(child, 1).status());
+            drain(cleanup, work);
+            assertEquals("ACTIVE_DATA_REMOVED", phase(account));
+            assertEquals(DeletionCleanup.Progress.COMPLETE, cleanup.step(new CleanupSchedule.Work(1, child.commandId(), 3)));
+            assertEquals("ACTIVE_DATA_REMOVED", phase(child));
+        }
+    }
+
+    private static void drain(DeletionCleanup cleanup, CleanupSchedule.Work work) {
+        for (int batch = 0; batch < 12; batch++) {
+            if (cleanup.step(work) == DeletionCleanup.Progress.COMPLETE) return;
+        }
+        fail("fenced account did not finish after its bounded synthetic batches");
     }
 
     @Test void runningSlotNeedsLiveIncarnationAndActualHolderExit() throws Exception {
