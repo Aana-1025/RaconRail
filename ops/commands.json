@@ -191,6 +191,9 @@
     },
     "usage-integration": {
       "argv": ["{python}","ops/verify_usage.py"]
+    },
+    "fenced-output-integration": {
+      "argv": ["{python}","ops/verify_fenced_output.py"]
     }
   },
   "task_suites": {
@@ -517,6 +520,25 @@
       "pg": {
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","usage-integration"]
+      }
+    },
+    "RR-16": {
+      "security": {
+        "status": "BLOCKED",
+        "reason": "Deletion and closure require application-wide writer gating, exact intent replay and integrated HTTP/browser verification"
+      }
+    },
+    "RR-16.1": {
+      "pg": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","fenced-output-integration"],
+        "scope": "Fenced output cleanup only. Actual PostgreSQL role and generation checks, a published synthetic run and bounded maintenance deletion"
+      }
+    },
+    "RR-16.2": {
+      "security": {
+        "status": "BLOCKED",
+        "reason": "Closure is gated on the integrated RR-16 lifecycle fence and one-use same-subject intent"
       }
     }
   }

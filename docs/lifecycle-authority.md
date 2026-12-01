@@ -36,3 +36,9 @@ The resulting barrier is explicitly `LOCAL_ONLY`. A local force, hash, or HMAC d
 `RecoveryAdmission` begins locked. It can become ready only after a trusted prior-exit verifier accepts the exact predecessor and a distinct independent-barrier port returns the same journal identity, sequence and head digest as the fully replayed local journal. The local journal cannot implement that independent port, and there is no force-ready API.
 
 Concrete supervisor evidence, hosted independent journal/barrier storage, worker/session reconciliation, lifecycle cleanup, and complete account/case closure remain later integration work. This module does not claim those boundaries are complete.
+
+## Fenced output cleanup
+
+The maintenance adapter can remove one run's output after the current case or account generation has been fenced and PostgreSQL confirms a matching suppression, a journal sequence and no held case work. Each transaction removes the publication marker, up to 64 ordered findings, or the remaining manifests. Its retries leave run and allocation records intact for later cleanup. Database guards retain sealed-data immutability for ordinary writes and distinguish worker cleanup of unsealed private output from lifecycle cleanup.
+
+The caller must verify writer quiescence before releasing any execution or intake ownership. The adapter does not stop workers, set retention status, reclaim quota or implement a deletion endpoint.

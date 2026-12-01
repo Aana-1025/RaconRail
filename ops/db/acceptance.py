@@ -46,7 +46,7 @@ check('full transaction marker rejects equal low-32-bit identity',lambda:sql(f"B
 check('ambiguous application bindings persist',lambda:eq('SELECT count(*) FROM rr.application_order;','2',role='rr_control',workspace=W))
 check('single nonterminal run enforced',lambda:sql(f"INSERT INTO rr.analysis_run(workspace_id,case_id,run_id,input_id,rule_version,currency_version,normalizer_version,config,config_digest,reference_at,requested_at,deadline_at,operational_phase,result_reservation_id,validation_system_ms) SELECT workspace_id,case_id,'{A}',input_id,rule_version,currency_version,normalizer_version,config,config_digest,reference_at,requested_at,deadline_at,operational_phase,result_reservation_id,validation_system_ms FROM rr.analysis_run;",expected='23505'))
 check('unsealed output cannot publish',lambda:sql(f"INSERT INTO rr.publication(workspace_id,case_id,run_id,attempt_no,published_at,semantic_digest) VALUES('{W}','{C}','{R}',1,now(),{D});",role='rr_worker',workspace=W,expected='23503'))
-new_finding=f"INSERT INTO rr.finding(workspace_id,case_id,run_id,attempt_no,finding_id,rule_id,classification,subject_kind,subject_id,source_refs,explanation_code,safe_values,encoded_bytes) VALUES('{W}','{C}','{R}',1,'{A}','rule','DIFFERENCE','order','order1','{{}}','difference','{{}}',10);"
+new_finding=f"INSERT INTO rr.finding(workspace_id,case_id,run_id,attempt_no,finding_id,rule_id,classification,subject_kind,subject_id,source_refs,explanation_code,safe_values,encoded_bytes) VALUES('{W}','{C}','{R}',1,'{A}','rule','DIFFERENCE','order','order1','[]','difference','{{}}',10);"
 check('worker can write private finding',lambda:sql(new_finding,role='rr_worker',workspace=W))
 check('control cannot read private batches',lambda:eq('SELECT count(*) FROM rr.finding;','0',role='rr_control',workspace=W))
 check('incomplete seal rejected',lambda:sql('UPDATE rr.output_manifest SET sealed=true,digest='+D+';',role='rr_worker',workspace=W,expected='23514'))
@@ -73,9 +73,34 @@ def concurrent_admission():
  assert any('23505' in p.stderr for p in results)
 check('concurrent active-run contenders produce one winner',concurrent_admission)
 sql(f"INSERT INTO rr.case_execution_slot(workspace_id,case_id,owner_run_id,owner_attempt_no,runtime_id,token,held_since) VALUES('{W}','{C}','{R}',1,'{A}','{A}',now());",role='rr_worker',workspace=W)
-sql('DELETE FROM rr.publication; DELETE FROM rr.finding; DELETE FROM rr.output_manifest;',role='rr_maintenance')
+check('publication cannot be deleted without fenced cleanup',lambda:sql("DELETE FROM rr.publication;",role='rr_maintenance',expected='23514'))
+sql(f"""
+BEGIN;
+UPDATE rr.case_record SET generation=2,state='DELETING' WHERE workspace_id='{W}' AND case_id='{C}';
+UPDATE rr.analysis_run SET operational_phase='SUPPRESSED',terminal_at=now() WHERE terminal_at IS NULL;
+INSERT INTO rr.deletion_operation(operation_id,account_id,account_generation,workspace_id,case_id,scope_kind,resource_id,
+    resource_generation,command_key,fingerprint_version,fingerprint,phase,journal_sequence,deadline_base,fenced_commit_known)
+VALUES('{T}','{W}',1,'{W}','{C}','CASE','{C}',1,'cleanup-fixture','FingerprintV1',{D},'FENCED',1,now(),true);
+INSERT INTO rr.suppression(scope_kind,account_id,account_generation,resource_id,resource_generation,operation_id,
+    deny_from,retain_until,payload_retirement_verified,retention_breach)
+VALUES('CASE','{W}',1,'{C}',1,'{T}',now(),now()+interval '35 days',false,false);
+COMMIT;
+""")
+check('fenced publication stays while the execution slot is held',lambda:sql("DELETE FROM rr.publication;",role='rr_maintenance',expected='23514'))
 check('held execution slot blocks attempt removal',lambda:sql('DELETE FROM rr.run_attempt;',role='rr_maintenance',expected='23503'))
 sql('UPDATE rr.case_execution_slot SET owner_run_id=NULL,owner_attempt_no=NULL,runtime_id=NULL,token=NULL,held_since=NULL;',role='rr_maintenance')
+check('sealed outputs removable child first with confirmed fence and released fixture slot',
+      lambda:sql('DELETE FROM rr.publication; DELETE FROM rr.finding; DELETE FROM rr.output_manifest;',role='rr_maintenance'))
 check('child-first execution cleanup succeeds after explicit release',lambda:sql('DELETE FROM rr.run_attempt; DELETE FROM rr.case_execution_slot; DELETE FROM rr.analysis_run; DELETE FROM rr.quota_allocation;',role='rr_maintenance'))
 check('deferred pair removed together in bounded transaction',lambda:sql('BEGIN; DELETE FROM rr.provider_payment; DELETE FROM rr.provider_charge; DELETE FROM rr.application_order; DELETE FROM rr.artifact; DELETE FROM rr.input_version; COMMIT;',role='rr_maintenance'))
 check('payload parents removable after child cleanup',lambda:sql('DELETE FROM rr.intake; DELETE FROM rr.case_record; DELETE FROM rr.workspace; DELETE FROM rr.account;',role='rr_maintenance'))
+# This SQL fixture never starts a process. Retire only its exact synthetic row
+# after removing its execution slot so the next fixture sees a clean runtime.
+check('retire the synthetic SQL-only incarnation',lambda:eq(f"""
+    WITH retired AS (
+        UPDATE rr.runtime_incarnation SET state='EXITED'
+        WHERE runtime_id='{A}' AND state='READY'
+            AND NOT EXISTS (SELECT 1 FROM rr.case_execution_slot WHERE runtime_id='{A}')
+        RETURNING 1
+    ) SELECT count(*) FROM retired;
+    """,'1',role='rr_maintenance'))

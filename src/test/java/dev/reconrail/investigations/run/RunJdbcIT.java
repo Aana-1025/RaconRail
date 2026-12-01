@@ -39,6 +39,73 @@ class RunJdbcIT {
     private static String required(String name){String v=System.getenv(name);if(v==null||v.isBlank())throw new IllegalStateException(name);return v;}
     private static String hex(int seed){return String.format("%064x",seed);}
     private static byte[] sha(byte[] value){try{return MessageDigest.getInstance("SHA-256").digest(value);}catch(GeneralSecurityException e){throw new IllegalStateException(e);}}
+
+    @Test void outputCleanupRequiresExactFenceAndClearedWriterAuthority() {
+        for (boolean accountClosure : new boolean[]{false, true}) {
+            var fixture = seed(accountClosure ? 16 : 17);
+            var workspace = fixture.workspaceId();
+            var caseId = fixture.caseId();
+            var account = fixture.accountId();
+            var task = Tasks.oneTime("rr-analysis-run-v1",RunWork.class).execute((instance,context)->{});
+            var client = SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(controlSource),task)
+                .tableName("rr_internal.scheduled_tasks").serializer(new WorkSerializer()).build();
+            var runs = new RunService(control,new DataSourceTransactionManager(controlSource),CLOCK,new RunSchedulerProducer(client,task));
+            var started = runs.start(fixture.principal(), caseId, "cleanup_case_run_001", request(fixture));
+            UUID run = UUID.fromString(started.view().id());
+            var workerTransactions = new DataSourceTransactionManager(workerSource);
+            new RunWorker(worker,workerTransactions,CLOCK,runtime,new ResultExecutor(worker,workerTransactions,CLOCK))
+                .execute(new RunWork(1,workspace,caseId,run,1,1));
+            assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr.publication WHERE run_id=?",Integer.class,run));
+            var cleanup = new dev.reconrail.lifecycle.FencedOutputCleanup(maintenance,new DataSourceTransactionManager(maintenanceSource));
+            UUID operation = UUID.randomUUID();
+            assertThrows(IllegalStateException.class, () -> cleanup.step(operation,account,workspace,caseId,run));
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> maintenance.update("DELETE FROM rr.publication WHERE run_id=?", run));
+
+            String kind = accountClosure ? "ACCOUNT" : "CASE";
+            UUID resource = accountClosure ? account : caseId;
+            new TransactionTemplate(new DataSourceTransactionManager(ownerSource)).executeWithoutResult(status -> {
+                owner.update("""
+                    INSERT INTO rr.deletion_operation(operation_id,account_id,account_generation,workspace_id,
+                        case_id,scope_kind,resource_id,resource_generation,command_key,fingerprint_version,fingerprint,
+                        phase,journal_sequence,deadline_base,fenced_commit_known)
+                    VALUES(?,?,1,?,?,?,?,1,'local_cleanup_fixture','FingerprintV1',?,'FENCED',1,now(),true)
+                    """,operation,account,accountClosure?null:workspace,accountClosure?null:caseId,kind,resource,new byte[32]);
+                owner.update("""
+                    INSERT INTO rr.suppression(scope_kind,account_id,account_generation,resource_id,resource_generation,
+                        operation_id,deny_from,retain_until,payload_retirement_verified,retention_breach)
+                    VALUES(?,?,1,?,1,?,now(),now()+interval '35 days',false,false)
+                    """,kind,account,resource,operation);
+                if (accountClosure) owner.update("UPDATE rr.account SET state='CLOSING',generation=2 WHERE account_id=?",account);
+                else owner.update("UPDATE rr.case_record SET state='DELETING',generation=2 WHERE workspace_id=? AND case_id=?",workspace,caseId);
+                owner.update("""
+                    UPDATE rr.case_execution_slot SET owner_run_id=?,owner_attempt_no=1,runtime_id=?,token=?,held_since=now()
+                    WHERE workspace_id=? AND case_id=?
+                    """,run,runtime.id(),UUID.randomUUID(),workspace,caseId);
+            });
+            assertThrows(IllegalStateException.class, () -> cleanup.step(operation,account,workspace,caseId,run));
+            owner.update("""
+                UPDATE rr.case_execution_slot SET owner_run_id=NULL,owner_attempt_no=NULL,runtime_id=NULL,token=NULL,held_since=NULL
+                WHERE workspace_id=? AND case_id=?
+                """,workspace,caseId);
+            assertThrows(IllegalStateException.class, () -> cleanup.step(UUID.randomUUID(),account,workspace,caseId,run));
+            assertThrows(IllegalStateException.class, () -> cleanup.step(operation,UUID.randomUUID(),workspace,caseId,run));
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> maintenance.update("DELETE FROM rr.finding WHERE run_id=?",run));
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
+                new TransactionTemplate(workerTransactions).executeWithoutResult(status -> {
+                    worker.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());
+                    worker.update("DELETE FROM rr.finding WHERE run_id=?",run);
+                }));
+            long charged = owner.queryForObject("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,workspace);
+            assertEquals(1, cleanup.step(operation,account,workspace,caseId,run));
+            assertEquals(3, cleanup.step(operation,account,workspace,caseId,run));
+            assertEquals(1, cleanup.step(operation,account,workspace,caseId,run));
+            assertEquals(0, cleanup.step(operation,account,workspace,caseId,run));
+            assertEquals(charged, owner.queryForObject("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,workspace));
+            owner.update("DELETE FROM rr_internal.scheduled_tasks WHERE task_name='rr-analysis-run-v1'");
+        }
+    }
     @Test void findingsRejectOwnedPrivateBatchesAndStalePrincipals() {
         Fixture fixture = seed(13);
         var task = Tasks.oneTime("rr-analysis-run-v1", RunWork.class).execute((instance, context) -> {});
