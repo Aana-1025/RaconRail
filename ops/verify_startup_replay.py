@@ -1,4 +1,4 @@
-"""Verify exact suppression replay and protected startup with disposable fixtures."""
+"""Verify exact suppression replay, protected startup and atomic fencing with disposable fixtures."""
 import os
 from pathlib import Path
 import subprocess

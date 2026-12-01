@@ -111,7 +111,7 @@ def main():
                     RR_TEST_JDBC_PASSWORD=password,RR_TEST_ACCOUNT_ID=account_id,
                     RR_TEST_WORKSPACE_ID=workspace_id,RR_TEST_CASE_ID=case_id)
                 lifecycle_tests='GatedHttpIT,LifecycleJdbcIT,PrivateResponseJdbcIT'
-                if os.environ.get('RR_REPLAY_TESTS')=='1':lifecycle_tests+=',StartupReplayJdbcIT'
+                if os.environ.get('RR_REPLAY_TESTS')=='1':lifecycle_tests+=',StartupReplayJdbcIT,DeletionFenceJdbcIT'
                 args=wrapper+['--batch-mode','--settings','.mvn/settings.xml','-Dmaven.repo.local='+str(ROOT/'.local-tools/m2/repository'),
                     '-DargLine=-Duser.timezone=UTC','-Dtest='+lifecycle_tests,'test']
                 lifecycle=call(args,env=env,ok=False)

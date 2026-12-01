@@ -17,22 +17,24 @@ final class JdbcSuppressionReplay {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final Clock clock;
+    private final DeletionRecords records;
 
     JdbcSuppressionReplay(JdbcTemplate jdbc, PlatformTransactionManager manager, Clock clock) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setTimeout(5);
         this.clock = clock;
+        this.records = new DeletionRecords(jdbc);
     }
 
     Cursor position() {
-        return transaction.execute(status -> { limits(); return readPosition(""); });
+        return transaction.execute(status -> { DeletionRecords.limits(jdbc); return readPosition(""); });
     }
 
     void initializeEmpty(UUID runtime, IntentJournal.LocalBarrier head) {
         if (head.sequence()!=0) throw new IllegalArgumentException("REPLAY_EXPECTED_EMPTY_HEAD");
         transaction.executeWithoutResult(status -> {
-            limits();
+            DeletionRecords.limits(jdbc);
             requireStarting(runtime);
             jdbc.update("""
                 INSERT INTO rr.recovery_cursor(singleton,journal_identity,applied_sequence,checkpoint_digest,service_clock_high_water,runtime_id)
@@ -46,7 +48,7 @@ final class JdbcSuppressionReplay {
         var receipt = record.receipt();
         if (!intent.replayable()) throw new IllegalStateException("REPLAY_INTENT_INCOMPLETE");
         transaction.executeWithoutResult(status -> {
-            limits();
+            DeletionRecords.limits(jdbc);
             requireStarting(runtime);
             Cursor prior = readPosition(" FOR UPDATE");
             if (prior != null) {
@@ -59,9 +61,9 @@ final class JdbcSuppressionReplay {
                     "REPLAY_PREFIX_MISMATCH");
             } else require(receipt.sequence()==1,"REPLAY_PREFIX_MISMATCH");
 
-            boolean fenced = rememberOperation(intent,receipt);
+            boolean fenced = records.rememberJournaled(intent,receipt);
             denyCurrent(intent.scope(),fenced);
-            rememberSuppression(intent);
+            records.rememberSuppression(intent);
             Timestamp now = Timestamp.from(clock.instant().truncatedTo(ChronoUnit.MICROS));
             jdbc.update("""
                 INSERT INTO rr.recovery_cursor(singleton,journal_identity,applied_sequence,checkpoint_digest,service_clock_high_water,runtime_id)
@@ -84,55 +86,6 @@ final class JdbcSuppressionReplay {
         var rows=jdbc.query("SELECT journal_identity,applied_sequence,checkpoint_digest FROM rr.recovery_cursor WHERE singleton=1"+lock,
             (row,index)->new Cursor(row.getObject(1,UUID.class),row.getLong(2),row.getBytes(3)));
         return rows.isEmpty()?null:rows.getFirst();
-    }
-
-    private boolean rememberOperation(JournalIntent intent, IntentJournal.AppendReceipt receipt) {
-        var scope=intent.scope();
-        UUID caseId=scope.kind()==AuthorityScope.Kind.CASE?scope.resourceId():null;
-        Timestamp prepared=Timestamp.from(intent.requestedAt()), deadline=Timestamp.from(intent.deadlineBase());
-        jdbc.update("""
-            INSERT INTO rr.deletion_operation(operation_id,account_id,account_generation,workspace_id,case_id,scope_kind,
-                resource_id,resource_generation,command_key,fingerprint_version,fingerprint,receipt_sha256,phase,
-                journal_sequence,deadline_base,fenced_commit_known,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'JOURNALED',?,?,false,?,?) ON CONFLICT DO NOTHING
-            """,intent.commandId(),scope.accountId(),scope.accountGeneration(),scope.workspaceId(),caseId,scope.kind().name(),
-            scope.resourceId(),scope.resourceGeneration(),intent.commandKey(),intent.fingerprintVersion(),intent.fingerprint(),
-            intent.receiptSha256(),receipt.sequence(),deadline,prepared,prepared);
-        var matching=jdbc.queryForList("""
-            SELECT fenced_commit_known FROM rr.deletion_operation
-            WHERE operation_id=? AND account_id=? AND account_generation=?
-                AND workspace_id IS NOT DISTINCT FROM ?::uuid AND case_id IS NOT DISTINCT FROM ?::uuid
-                AND scope_kind=? AND resource_id=? AND resource_generation=? AND command_key=?
-                AND fingerprint_version=? AND fingerprint=? AND receipt_sha256 IS NOT DISTINCT FROM ?::bytea
-                AND deadline_base=? AND created_at=? AND (
-                    (journal_sequence=? AND (fenced_commit_known OR phase='JOURNALED'))
-                    OR (phase='PREPARING' AND NOT fenced_commit_known AND journal_sequence IS NULL)
-                )
-            FOR UPDATE
-            """,Boolean.class,intent.commandId(),scope.accountId(),scope.accountGeneration(),scope.workspaceId(),caseId,
-            scope.kind().name(),scope.resourceId(),scope.resourceGeneration(),intent.commandKey(),intent.fingerprintVersion(),
-            intent.fingerprint(),intent.receiptSha256(),deadline,prepared,receipt.sequence());
-        require(matching.size()==1,"REPLAY_OPERATION_CONFLICT");
-        jdbc.update("""
-            UPDATE rr.deletion_operation SET phase='JOURNALED',journal_sequence=?,updated_at=CURRENT_TIMESTAMP,row_version=row_version+1
-            WHERE operation_id=? AND phase='PREPARING' AND NOT fenced_commit_known
-            """,receipt.sequence(),intent.commandId());
-        return matching.getFirst();
-    }
-
-    private void rememberSuppression(JournalIntent intent) {
-        var scope=intent.scope();
-        jdbc.update("""
-            INSERT INTO rr.suppression(scope_kind,account_id,account_generation,resource_id,resource_generation,
-                operation_id,deny_from,retain_until,payload_retirement_verified,retention_breach)
-            VALUES (?,?,?,?,?,?,?,?,false,false) ON CONFLICT DO NOTHING
-            """,scope.kind().name(),scope.accountId(),scope.accountGeneration(),scope.resourceId(),scope.resourceGeneration(),
-            intent.commandId(),Timestamp.from(intent.deadlineBase()),Timestamp.from(intent.deadlineBase().plus(35,ChronoUnit.DAYS)));
-        require(Boolean.TRUE.equals(jdbc.queryForObject("""
-            SELECT EXISTS (SELECT 1 FROM rr.suppression WHERE scope_kind=? AND account_id=? AND account_generation=?
-                AND resource_id=? AND resource_generation=? AND operation_id=?)
-            """,Boolean.class,scope.kind().name(),scope.accountId(),scope.accountGeneration(),scope.resourceId(),
-            scope.resourceGeneration(),intent.commandId())),"REPLAY_SUPPRESSION_CONFLICT");
     }
 
     private void denyCurrent(AuthorityScope scope, boolean fenced) {
@@ -172,13 +125,6 @@ final class JdbcSuppressionReplay {
             require(resource.generation()==expected,"REPLAY_GENERATION_CONFLICT");
             if(!"DENY_PENDING".equals(resource.state()))require(jdbc.update(update,args)==1,"REPLAY_DENIAL_CONFLICT");
         }
-    }
-
-    private void limits() {
-        jdbc.execute("SET LOCAL lock_timeout='250ms'");
-        jdbc.execute("SET LOCAL statement_timeout='2s'");
-        jdbc.execute("SET LOCAL idle_in_transaction_session_timeout='2s'");
-        jdbc.execute("SET LOCAL synchronous_commit='on'");
     }
 
     private static void require(boolean condition,String code) {

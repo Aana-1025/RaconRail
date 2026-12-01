@@ -531,14 +531,14 @@
     "RR-16": {
       "security": {
         "status": "BLOCKED",
-        "reason": "Deletion and closure require application-wide writer gating, exact intent replay and integrated HTTP/browser verification"
+        "reason": "Full deletion and closure require bounded cleanup and integrated command, session, fresh-auth and HTTP/browser verification"
       }
     },
     "RR-16.1": {
       "fault": {
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","startup-replay-integration"],
-        "scope": "Canonical local journal replay, protected startup, persisted denial and command scope against local PostgreSQL, Keycloak and Chromium; no hosted proof or destructive HTTP acknowledgement"
+        "scope": "Canonical local journal replay, protected startup and atomic lifecycle fence with cleanup scheduling against local PostgreSQL, Keycloak and Chromium; no hosted proof or destructive HTTP acknowledgement"
       },
       "security": {
         "status": "IMPLEMENTED",
