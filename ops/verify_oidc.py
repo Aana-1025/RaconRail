@@ -100,6 +100,15 @@ def verify(root,env,evidence):
                     if process.poll() is not None:raise RuntimeError('Auth application startup failed')
                     time.sleep(1)
                 raise RuntimeError('Auth application readiness failed')
+            if os.environ.get('RR_REPLAY_TESTS')=='1':
+                stage='required-recovery-startup'
+                with (evidence/'required-recovery-app.log').open('w',encoding='utf-8') as output:
+                    locked=subprocess.run([java,'-Duser.timezone=UTC','-jar',str(root/'target/reconrail-0.1.0-SNAPSHOT.jar'),
+                        f'--server.port={appport}'],env={**appenv,'RR_RECOVERY_REQUIRED':'true'},
+                        stdout=output,stderr=subprocess.STDOUT,timeout=45)
+                if locked.returncode==0 or 'RECOVERY_PROOF_ADAPTER_REQUIRED' not in (evidence/'required-recovery-app.log').read_text(encoding='utf-8'):
+                    raise RuntimeError('Assertion failed: protected startup requires independent recovery adapters')
+                checks.append({'name':'protected startup fails closed without independent recovery adapters','status':'PASS'})
             app,logfile=start_application('oidc-app.log')
             if os.environ.get('RR_BROWSER_HOLD')=='1':
                 control=root/'.local-tools/research/rr06/browser-control.json';release=root/'.local-tools/research/rr06/browser-release'
@@ -286,6 +295,14 @@ def verify(root,env,evidence):
             check('logout removes local authority',browser.get(origin+'/api/session',timeout=5).status_code==401)
             if os.environ.get('RR_CASE_FLOW')=='1':
                 stage='case-closure';owned_container=env.get('RR_TEST_DB_CONTAINER','');label=run(['docker','inspect',owned_container,'--format','{{ index .Config.Labels "dev.reconrail.test" }}']);check('closure mutation targets owned disposable database',label==owned_container)
+                if os.environ.get('RR_REPLAY_TESTS')=='1':
+                    sql=f"UPDATE rr.case_record SET state='DENY_PENDING' WHERE workspace_id='{alice['workspaceId']}' AND case_id='{case_id}';"
+                    run(['docker','exec','-i',owned_container,'psql','-X','-v','ON_ERROR_STOP=1','-U','postgres','-d','reconrail','-c',sql])
+                    commands=[('CREATE_CASE','rr08_case_command_0001'),('PATCH_CASE','rr15_patch_edit_01'),
+                              ('UPLOAD_INTAKE','rr09_http_valid_0001'),('START_RUN','rr11_run_command_0001')]
+                    hidden=[closure_browser.get(origin+f'/api/v1/commands/{action}/{key}',timeout=5) for action,key in commands]
+                    check('pending case suppresses previous owned command effects',all(result.status_code==404
+                          and result.json()['code']=='not_found' for result in hidden))
                 sql="UPDATE rr.account SET state='CLOSED',generation=generation+1,closed_at=CURRENT_TIMESTAMP WHERE account_id='"+alice['accountId']+"';";run(['docker','exec','-i',owned_container,'psql','-X','-v','ON_ERROR_STOP=1','-U','postgres','-d','reconrail','-c',sql])
                 closed_detail=closure_browser.get(origin+'/api/v1/cases/'+case_id,timeout=5);closed_list=closure_browser.get(origin+'/api/v1/cases',timeout=5);check('closed account cannot read detail or infer list count',closed_detail.status_code==401 and closed_list.status_code==401 and closed_detail.json().get('code')=='unauthenticated' and closed_list.json().get('code')=='unauthenticated')
     except Exception as error:

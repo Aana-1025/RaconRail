@@ -12,33 +12,35 @@ class RecoveryAdmissionTest {
 
     @Test void sameDiskBarrierAndUnverifiedExitCannotOpenRecovery() {
         var admission = new RecoveryAdmission(); var local = localBarrier();
-        IOException exitFailure = assertThrows(IOException.class, () -> admission.openEpoch(PREDECESSOR, local,
+        IOException exitFailure = assertThrows(IOException.class, () -> admission.restoreEpoch(PREDECESSOR, local,
                 id -> { throw new IOException("PRIOR_EXIT_UNPROVEN"); },
-                id -> independentBarrier()));
+                id -> independentBarrier(), head -> fail("must not replay before exit proof")));
         assertEquals("PRIOR_EXIT_UNPROVEN", exitFailure.getMessage());
         assertEquals(RecoveryAdmission.State.LOCKED_RECOVERY, admission.state());
 
-        IOException barrierFailure = assertThrows(IOException.class, () -> admission.openEpoch(PREDECESSOR, local,
-                id -> {}, id -> { throw new IOException("INDEPENDENT_BARRIER_UNAVAILABLE"); }));
+        IOException barrierFailure = assertThrows(IOException.class, () -> admission.restoreEpoch(PREDECESSOR, local,
+                id -> {}, id -> { throw new IOException("INDEPENDENT_BARRIER_UNAVAILABLE"); },
+                head -> fail("must not replay before an independent head")));
         assertEquals("INDEPENDENT_BARRIER_UNAVAILABLE", barrierFailure.getMessage());
         assertEquals(RecoveryAdmission.State.LOCKED_RECOVERY, admission.state());
     }
 
     @Test void exactIndependentEvidenceOpensOnceAndCanOnlyDrainAfterward() throws Exception {
         var admission = new RecoveryAdmission();
-        admission.openEpoch(PREDECESSOR, localBarrier(), id -> {}, id -> independentBarrier());
+        admission.restoreEpoch(PREDECESSOR, localBarrier(), id -> {}, id -> independentBarrier(),
+            head -> assertEquals(RecoveryAdmission.State.LOCKED_RECOVERY,admission.state()));
         assertEquals(RecoveryAdmission.State.READY, admission.state());
-        assertThrows(IllegalStateException.class, () -> admission.openEpoch(
-                PREDECESSOR, localBarrier(), id -> {}, id -> independentBarrier()));
+        assertThrows(IllegalStateException.class, () -> admission.restoreEpoch(
+                PREDECESSOR, localBarrier(), id -> {}, id -> independentBarrier(), head -> {}));
         admission.stopAdmission(); assertEquals(RecoveryAdmission.State.DRAINING, admission.state());
     }
 
     @Test void staleOrDifferentIndependentHeadCannotAuthorizeReplay() {
         var local = localBarrier(); var admission = new RecoveryAdmission();
-        assertThrows(IOException.class, () -> admission.openEpoch(PREDECESSOR, local, id -> {},
-                id -> new RecoveryAdmission.IndependentBarrier(id, local.sequence() + 1, local.recordDigest())));
-        assertThrows(IOException.class, () -> admission.openEpoch(PREDECESSOR, local, id -> {},
-                id -> new RecoveryAdmission.IndependentBarrier(id, local.sequence(), digest((byte) 9))));
+        assertThrows(IOException.class, () -> admission.restoreEpoch(PREDECESSOR, local, id -> {},
+                id -> new RecoveryAdmission.IndependentBarrier(id, local.sequence() + 1, local.recordDigest()), head -> {}));
+        assertThrows(IOException.class, () -> admission.restoreEpoch(PREDECESSOR, local, id -> {},
+                id -> new RecoveryAdmission.IndependentBarrier(id, local.sequence(), digest((byte) 9)), head -> {}));
     }
 
     private static RecoveryAdmission.IndependentBarrier independentBarrier() {

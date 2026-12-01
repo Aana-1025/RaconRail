@@ -35,11 +35,15 @@ An ambiguous journal acknowledgement stays denied. Retry uses the same command a
 
 The resulting barrier is explicitly `LOCAL_ONLY`. A local force, hash, or HMAC does not prove external freshness, directory-entry durability, off-host survival, or disaster recovery.
 
+New replayable records authenticate the approved canonical journal body, including the journal identity, sequence, key, command fingerprint and optional closure receipt digest. Startup rejects legacy frames which omit the exact command identity. The original fixture reader can still inspect them. Replay pages have a 100-record and 64-KiB ceiling.
+
 ## Runtime recovery boundary
 
 `RecoveryAdmission` begins locked. It can become ready only after a trusted prior-exit verifier accepts the exact predecessor and a distinct independent-barrier port returns the same journal identity, sequence and head digest as the fully replayed local journal. The local journal cannot implement that independent port, and there is no force-ready API.
 
-Concrete supervisor evidence, hosted independent journal/barrier storage, worker/session reconciliation, lifecycle cleanup, and complete account/case closure remain later integration work. This module does not claim those boundaries are complete.
+Protected startup reserves a single runtime and verifies the independent head before replay. Each PostgreSQL transaction applies the authenticated next intent, stages conservative denial and advances the cursor together. Restart verifies that the cursor matches a prefix of the authenticated journal. The runtime requires trusted reconciliation and a second independent head check before private HTTP and workers can start.
+
+Hosted authentication and explicitly required recovery fail closed without an installed proof adapter. Ordinary synthetic loopback authentication can still start on a database with no replay cursor. The replayed database phase is `JOURNALED`. Durable t0 acknowledgement, full lifecycle cleanup, and the physical hosted proof and reconciliation adapters remain separate work.
 
 ## Fenced output cleanup
 

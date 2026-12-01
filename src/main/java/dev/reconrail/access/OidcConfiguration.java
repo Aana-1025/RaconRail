@@ -40,7 +40,8 @@ class OidcConfiguration {
         var factory=new SimpleClientHttpRequestFactory();factory.setConnectTimeout(3000);factory.setReadTimeout(3000);var rest=new RestTemplate(factory);Map<String,JwtDecoder> cache=new HashMap<>();
         return client->{synchronized(cache){return cache.computeIfAbsent(client.getRegistrationId(),id->{var decoder=NimbusJwtDecoder.withJwkSetUri(client.getProviderDetails().getJwkSetUri()).jwsAlgorithm(SignatureAlgorithm.RS256).restOperations(rest).build();decoder.setClaimSetConverter(OidcIdTokenDecoderFactory.createDefaultClaimTypeConverter());decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(new JwtTimestampValidator(Duration.ofSeconds(60)),new OidcIdTokenValidator(client)));return decoder;});}};
     }
-    @Bean SecurityFilterChain authenticatedSecurity(HttpSecurity http,ClientRegistrationRepository clients,AccountBinder accounts,Clock clock,Environment env,IoGate gate,JdbcAuthorityProbe authority)throws Exception{
+    @Bean @DependsOn("runRuntime")
+    SecurityFilterChain authenticatedSecurity(HttpSecurity http,ClientRegistrationRepository clients,AccountBinder accounts,Clock clock,Environment env,IoGate gate,JdbcAuthorityProbe authority)throws Exception{
         String origin=SessionConfiguration.origin(env).toString();var contexts=new CompactSecurityContexts(accounts,clock);
         var resolver=new DefaultOAuth2AuthorizationRequestResolver(clients,"/oauth2/authorization");resolver.setAuthorizationRequestCustomizer(builder->{OAuth2AuthorizationRequestCustomizers.withPkce().accept(builder);builder.additionalParameters(p->p.put("max_age","0"));});
         var tokenFactory=new SimpleClientHttpRequestFactory();tokenFactory.setConnectTimeout(3000);tokenFactory.setReadTimeout(3000);

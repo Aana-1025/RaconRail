@@ -197,6 +197,9 @@
     },
     "private-writer-integration": {
       "argv": ["{python}","ops/verify_private_writers.py"]
+    },
+    "startup-replay-integration": {
+      "argv": ["{python}","ops/verify_startup_replay.py"]
     }
   },
   "task_suites": {
@@ -532,6 +535,11 @@
       }
     },
     "RR-16.1": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","startup-replay-integration"],
+        "scope": "Canonical local journal replay, protected startup, persisted denial and command scope against local PostgreSQL, Keycloak and Chromium; no hosted proof or destructive HTTP acknowledgement"
+      },
       "security": {
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","private-writer-integration"],

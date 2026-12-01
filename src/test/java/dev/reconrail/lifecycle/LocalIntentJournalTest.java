@@ -103,6 +103,38 @@ class LocalIntentJournalTest {
         }
     }
 
+    @Test void exactFramesKeepTheReceiptDigestAndAuthenticateJournalIdentity() throws Exception {
+        Path file=temp.resolve("exact.rrj");
+        var legacy=intent(UUID.randomUUID(),(byte)2);
+        var exact=new JournalIntent(legacy.commandId(),legacy.scope(),legacy.requestedAt(),legacy.deadlineBase(),
+            legacy.fingerprint(),"exact_closure_key_001","FingerprintV1",filled((byte)3));
+        IntentJournal.AppendReceipt receipt;
+        try(var journal=journal(file,(byte)4)) {
+            receipt=journal.putIntent(exact);
+            assertEquals(receipt,journal.putIntent(exact));
+        }
+        try(var journal=journal(file,(byte)4)) {
+            var head=journal.readLocalBarrier();
+            assertArrayEquals(receipt.recordDigest(),journal.digestAt(head,1));
+            var record=journal.readReplayPage(head,0).getFirst();
+            assertTrue(exact.sameBody(record.intent()));
+            assertArrayEquals(filled((byte)3),record.intent().receiptSha256());
+            assertTrue(journal.readReplayPage(head,1).isEmpty());
+            var changed=new JournalIntent(exact.commandId(),exact.scope(),exact.requestedAt(),exact.deadlineBase(),
+                exact.fingerprint(),exact.commandKey(),exact.fingerprintVersion(),filled((byte)5));
+            assertThrows(IOException.class,()->journal.putIntent(changed));
+        }
+        byte[] tampered=Files.readAllBytes(file);
+        tampered[12]^=1; // UUID in the transport header belongs to the authenticated record.
+        Files.write(file,tampered);
+        assertThrows(IOException.class,()->{try(var ignored=journal(file,(byte)4)){}});
+        try(var original=journal(temp.resolve("legacy-readable.rrj"),(byte)6)){
+            original.putIntent(legacy);
+            assertTrue(original.getIntent(legacy.commandId()).isPresent());
+            assertThrows(IOException.class,()->original.readReplayPage(original.readLocalBarrier(),0));
+        }
+    }
+
     private static LocalIntentJournal journal(Path file, byte fill) throws IOException {
         return journal(file, "local-test-key", fill);
     }

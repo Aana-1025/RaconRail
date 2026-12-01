@@ -258,7 +258,18 @@ final class CaseService {
             requireActiveRead(principal);
             var rows=effect(principal,action,key);if(rows.isEmpty())throw CaseProblem.notFound();var row=rows.getFirst();
             UUID effectId = (UUID) row.get("effect_id");
-            if (PATCH_CASE.equals(action)) readCase(principal, effectId);
+            String kind=(String)row.get("effect_kind");
+            String lineage = switch (kind) {
+                case "CASE" -> null;
+                case "INTAKE" -> "rr.intake i ON i.workspace_id=c.workspace_id AND i.case_id=c.case_id WHERE i.intake_id=?";
+                case "RUN" -> "rr.analysis_run r ON r.workspace_id=c.workspace_id AND r.case_id=c.case_id WHERE r.run_id=?";
+                default -> throw CaseProblem.notFound();
+            };
+            if(lineage==null)readCase(principal,effectId);
+            else if(!Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM rr.case_record c JOIN "+lineage
+                    +" AND c.workspace_id=? AND c.state IN ('ACTIVE','ARCHIVED'))",
+                Boolean.class,effectId,principal.workspaceId())))throw CaseProblem.notFound();
             return new Command("COMMITTED",(String)row.get("effect_kind"),effectId.toString());
         });
     }

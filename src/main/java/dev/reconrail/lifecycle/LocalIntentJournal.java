@@ -1,5 +1,6 @@
 package dev.reconrail.lifecycle;
 
+import dev.reconrail.evidence.codec.CanonicalCodec;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -26,18 +27,23 @@ public final class LocalIntentJournal implements IntentJournal, AutoCloseable {
     private static final int DIGEST_BYTES = 32;
     private static final int MAX_FRAME_BYTES = 16 * 1024;
     private static final byte[] EMPTY_DIGEST = new byte[DIGEST_BYTES];
+    private static final int MAX_PAGE_BYTES = 64 * 1024;
+    private static final int MAX_PAGE_RECORDS = 100;
 
-    private record Stored(JournalIntent intent, byte[] body, AppendReceipt receipt) { }
+    public record ReplayRecord(JournalIntent intent, AppendReceipt receipt) { }
+    private record Stored(JournalIntent intent, AppendReceipt receipt, int frameBytes) { }
 
     private final FileChannel channel;
     private final FileLock writerLock;
     private final Map<String, SecretKey> keys;
     private final String currentKeyId;
     private final LinkedHashMap<UUID, Stored> byCommand = new LinkedHashMap<>();
+    private final ArrayList<Stored> bySequence = new ArrayList<>();
     private UUID journalId;
     private long lastSequence;
     private byte[] lastDigest = EMPTY_DIGEST.clone();
     private boolean appendUncertain;
+    private boolean containsLegacyRecords;
 
     public LocalIntentJournal(Path file, Map<String, SecretKey> keys, String currentKeyId) throws IOException {
         Objects.requireNonNull(file, "file");
@@ -64,16 +70,17 @@ public final class LocalIntentJournal implements IntentJournal, AutoCloseable {
     @Override public synchronized AppendReceipt putIntent(JournalIntent intent) throws IOException {
         Objects.requireNonNull(intent, "intent");
         if (appendUncertain) throw new IOException("JOURNAL_REOPEN_REQUIRED");
-        byte[] body = encodeIntent(intent);
         Stored existing = byCommand.get(intent.commandId());
         if (existing != null) {
-            if (!MessageDigest.isEqual(existing.body, body)) throw new IOException("JOURNAL_BODY_CONFLICT");
+            if (!existing.intent.sameBody(intent)) throw new IOException("JOURNAL_BODY_CONFLICT");
             return existing.receipt;
         }
         long sequence = Math.addExact(lastSequence, 1);
+        byte[] body = encodeIntent(intent);
         byte[] payload = encodePayload(sequence, currentKeyId, lastDigest, body);
-        byte[] mac = hmac(keys.get(currentKeyId), payload);
-        byte[] digest = sha256(payload, mac);
+        byte[] authenticated = intent.replayable() ? canonical(intent, sequence, currentKeyId, lastDigest) : payload;
+        byte[] mac = hmac(keys.get(currentKeyId), authenticated);
+        byte[] digest = sha256(authenticated, mac);
         int frameLength = payload.length + mac.length + digest.length;
         if (frameLength > MAX_FRAME_BYTES) throw new IOException("JOURNAL_FRAME_TOO_LARGE");
         ByteBuffer frame = ByteBuffer.allocate(Integer.BYTES + frameLength)
@@ -88,9 +95,7 @@ public final class LocalIntentJournal implements IntentJournal, AutoCloseable {
             throw new IOException("JOURNAL_APPEND_UNCERTAIN", failure);
         }
         var receipt = new AppendReceipt(journalId, sequence, digest);
-        byCommand.put(intent.commandId(), new Stored(intent, body, receipt));
-        lastSequence = sequence;
-        lastDigest = digest;
+        remember(intent, receipt, frameLength);
         return receipt;
     }
 
@@ -101,6 +106,31 @@ public final class LocalIntentJournal implements IntentJournal, AutoCloseable {
 
     @Override public synchronized LocalBarrier readLocalBarrier() {
         return new LocalBarrier(journalId, lastSequence, lastDigest, EvidenceClass.LOCAL_ONLY);
+    }
+
+    public synchronized void requireReplayable(LocalBarrier expected) throws IOException {
+        if (appendUncertain || containsLegacyRecords || !readLocalBarrier().equals(expected))
+            throw new IOException("JOURNAL_REPLAY_HEAD_UNAVAILABLE");
+    }
+
+    public synchronized byte[] digestAt(LocalBarrier expected, long sequence) throws IOException {
+        requireReplayable(expected);
+        if (sequence < 0 || sequence > expected.sequence()) throw new IOException("JOURNAL_PREFIX_OUT_OF_RANGE");
+        return sequence == 0 ? EMPTY_DIGEST.clone() : bySequence.get(Math.toIntExact(sequence - 1)).receipt.recordDigest();
+    }
+
+    public synchronized List<ReplayRecord> readReplayPage(LocalBarrier expected, long after) throws IOException {
+        requireReplayable(expected);
+        if (after < 0 || after > expected.sequence()) throw new IOException("JOURNAL_PREFIX_OUT_OF_RANGE");
+        List<ReplayRecord> result = new ArrayList<>();
+        int bytes = 0;
+        for (int index = Math.toIntExact(after); index < bySequence.size() && result.size() < MAX_PAGE_RECORDS; index++) {
+            var record = bySequence.get(index);
+            if (bytes + record.frameBytes > MAX_PAGE_BYTES) break;
+            bytes += record.frameBytes;
+            result.add(new ReplayRecord(record.intent, record.receipt));
+        }
+        return List.copyOf(result);
     }
 
     private void initialize() throws IOException {
@@ -139,18 +169,57 @@ public final class LocalIntentJournal implements IntentJournal, AutoCloseable {
         Payload decoded = decodePayload(payload);
         SecretKey key = keys.get(decoded.keyId);
         if (key == null) throw new IOException("JOURNAL_KEY_UNAVAILABLE");
-        if (!MessageDigest.isEqual(mac, hmac(key, payload))) throw new IOException("JOURNAL_MAC_INVALID");
-        if (!MessageDigest.isEqual(digest, sha256(payload, mac))) throw new IOException("JOURNAL_DIGEST_INVALID");
+        JournalIntent intent = decodeIntent(decoded.intentBody);
+        if (intent.replayable() && !Arrays.equals(decoded.intentBody, encodeIntent(intent)))
+            throw new IOException("JOURNAL_WIRE_INVALID");
+        byte[] authenticated = intent.replayable() ? canonical(intent, decoded.sequence, decoded.keyId, decoded.previousDigest)
+                : payload;
+        if (!MessageDigest.isEqual(mac, hmac(key, authenticated))) throw new IOException("JOURNAL_MAC_INVALID");
+        if (!MessageDigest.isEqual(digest, sha256(authenticated, mac))) throw new IOException("JOURNAL_DIGEST_INVALID");
         if (decoded.sequence != lastSequence + 1) throw new IOException("JOURNAL_SEQUENCE_GAP");
         if (!MessageDigest.isEqual(decoded.previousDigest, lastDigest)) throw new IOException("JOURNAL_CHAIN_INVALID");
-        JournalIntent intent = decodeIntent(decoded.intentBody);
         Stored prior = byCommand.get(intent.commandId());
-        if (prior != null) throw new IOException(MessageDigest.isEqual(prior.body, decoded.intentBody)
+        if (prior != null) throw new IOException(prior.intent.sameBody(intent)
                 ? "JOURNAL_DUPLICATE_SEQUENCE" : "JOURNAL_BODY_CONFLICT");
         var receipt = new AppendReceipt(journalId, decoded.sequence, digest);
-        byCommand.put(intent.commandId(), new Stored(intent, decoded.intentBody, receipt));
-        lastSequence = decoded.sequence;
-        lastDigest = digest;
+        remember(intent, receipt, frameLength);
+    }
+
+    private void remember(JournalIntent intent, AppendReceipt receipt, int bytes) {
+        var stored = new Stored(intent, receipt, bytes + Integer.BYTES);
+        byCommand.put(intent.commandId(), stored);
+        bySequence.add(stored);
+        lastSequence = receipt.sequence();
+        lastDigest = receipt.recordDigest();
+        containsLegacyRecords |= !intent.replayable();
+    }
+
+    private byte[] canonical(JournalIntent intent, long sequence, String keyId, byte[] previous) throws IOException {
+        var scope = intent.scope();
+        var fields = new HashMap<String,Object>();
+        fields.put("version", "1");
+        fields.put("journalId", journalId.toString());
+        fields.put("sequence", Long.toString(sequence));
+        fields.put("previousDigest", HexFormat.of().formatHex(previous));
+        fields.put("keyId", keyId);
+        fields.put("operationId", intent.commandId().toString());
+        fields.put("accountId", scope.accountId().toString());
+        fields.put("accountGeneration", Long.toString(scope.accountGeneration()));
+        fields.put("scopeKind", scope.kind().name());
+        if (scope.workspaceId() != null) fields.put("workspaceId", scope.workspaceId().toString());
+        fields.put("resourceId", scope.resourceId().toString());
+        fields.put("resourceGeneration", Long.toString(scope.resourceGeneration()));
+        fields.put("commandKey", intent.commandKey());
+        fields.put("fingerprintVersion", intent.fingerprintVersion());
+        fields.put("fingerprint", HexFormat.of().formatHex(intent.fingerprint()));
+        fields.put("deadlineBase", intent.deadlineBase().toString());
+        fields.put("preparedAt", intent.requestedAt().toString());
+        if (intent.receiptSha256() != null) fields.put("receiptSha256", HexFormat.of().formatHex(intent.receiptSha256()));
+        try {
+            return CanonicalCodec.encode("rr.journal.intent.v1", "JournalIntent", fields);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("JOURNAL_CANONICAL_INVALID", failure);
+        }
     }
 
     private record Payload(long sequence, String keyId, byte[] previousDigest, byte[] intentBody) { }
@@ -182,20 +251,28 @@ public final class LocalIntentJournal implements IntentJournal, AutoCloseable {
     private static byte[] encodeIntent(JournalIntent intent) throws IOException {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            out.writeInt(1); writeUuid(out, intent.commandId()); writeUuid(out, intent.scope().accountId());
+            out.writeInt(intent.replayable() ? 2 : 1); writeUuid(out, intent.commandId()); writeUuid(out, intent.scope().accountId());
             out.writeLong(intent.scope().accountGeneration()); out.writeByte(intent.scope().kind().ordinal());
             if (intent.scope().workspaceId() == null) out.writeBoolean(false);
             else { out.writeBoolean(true); writeUuid(out, intent.scope().workspaceId()); }
             writeUuid(out, intent.scope().resourceId()); out.writeLong(intent.scope().resourceGeneration());
             writeInstant(out, intent.requestedAt()); writeInstant(out, intent.deadlineBase());
             out.write(intent.fingerprint());
+            if (intent.replayable()) {
+                writeText(out, intent.commandKey());
+                writeText(out, intent.fingerprintVersion());
+                byte[] receipt = intent.receiptSha256();
+                out.writeBoolean(receipt != null);
+                if (receipt != null) out.write(receipt);
+            }
         }
         return bytes.toByteArray();
     }
 
     private static JournalIntent decodeIntent(byte[] body) throws IOException {
         try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
-            if (in.readInt() != 1) throw new IOException("JOURNAL_INTENT_VERSION_INVALID");
+            int version = in.readInt();
+            if (version != 1 && version != 2) throw new IOException("JOURNAL_INTENT_VERSION_INVALID");
             UUID command = readUuid(in), account = readUuid(in); long accountGeneration = in.readLong();
             int kindOrdinal = in.readUnsignedByte();
             if (kindOrdinal >= AuthorityScope.Kind.values().length) throw new IOException("JOURNAL_SCOPE_INVALID");
@@ -203,9 +280,13 @@ public final class LocalIntentJournal implements IntentJournal, AutoCloseable {
             UUID resource = readUuid(in); long resourceGeneration = in.readLong();
             Instant requested = readInstant(in), deadline = readInstant(in);
             byte[] fingerprint = in.readNBytes(DIGEST_BYTES);
-            if (fingerprint.length != DIGEST_BYTES || in.available() != 0) throw new IOException("JOURNAL_INTENT_INVALID");
+            if (fingerprint.length != DIGEST_BYTES) throw new IOException("JOURNAL_INTENT_INVALID");
             var scope = new AuthorityScope(account, accountGeneration, AuthorityScope.Kind.values()[kindOrdinal], workspace, resource, resourceGeneration);
-            return new JournalIntent(command, scope, requested, deadline, fingerprint);
+            JournalIntent intent = version == 1 ? new JournalIntent(command, scope, requested, deadline, fingerprint)
+                    : new JournalIntent(command, scope, requested, deadline, fingerprint, readText(in, 128), readText(in, 64),
+                        in.readBoolean() ? in.readNBytes(DIGEST_BYTES) : null);
+            if (in.available() != 0) throw new IOException("JOURNAL_INTENT_INVALID");
+            return intent;
         } catch (EOFException | IllegalArgumentException failure) { throw new IOException("JOURNAL_INTENT_INVALID", failure); }
     }
 
