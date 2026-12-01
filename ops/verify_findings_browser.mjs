@@ -98,7 +98,73 @@ try {
     name:'rr_dev_session', value:fixture.cookie, url:origin.origin+'/', path:'/', httpOnly:true, sameSite:'Lax',
   });
   if (!cookie.success) throw new Error('Browser fixture cookie was unavailable');
-  if (fixture.history) {
+  if (fixture.usage) {
+    await open('/cases');
+    await check('Chromium shows the private Workspace usage entry', "!!document.querySelector('a[href=\"/account\"]')");
+    await click('a[href="/account"]');
+    const expected = JSON.stringify(fixture.usage);
+    await check('Chromium displays exact owned counters with an observation timestamp', `(() => {
+      const fields = [...document.querySelectorAll('dd')].map(field => field.textContent);
+      const expected = ${expected};
+      return document.querySelector('h1')?.textContent === 'Workspace usage'
+        && !!document.querySelector('time[datetime]')
+        && fields.includes(BigInt(expected.usedBytes).toLocaleString() + ' bytes')
+        && fields.includes(BigInt(expected.availableBytes).toLocaleString() + ' bytes');
+    })()`);
+    await command('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:false});
+    await check('Chromium compact usage fits without horizontal overflow',
+      'innerWidth === 390 && document.documentElement.scrollWidth <= innerWidth');
+    await evaluate(`(() => {
+      const request = window.fetch.bind(window);
+      window.fetch = (input, options) => input === '/api/v1/workspace/usage'
+        ? Promise.resolve(new Response(null, {status:503})) : request(input, options);
+      document.querySelector('button') && [...document.querySelectorAll('button')]
+        .find(button => button.textContent === 'Refresh usage')?.click();
+    })()`);
+    await check('Chromium refresh failure removes stale numbers and shows unavailable',
+      "document.querySelector('[role=alert]')?.textContent.includes('Workspace usage is unavailable') && !document.querySelector('dd')");
+  } else if (fixture.settings) {
+    const casePath = fixture.settings.casePath;
+    const settings = casePath + '/settings';
+    const press = label => evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent === ${JSON.stringify(label)})?.click()`);
+    await open(casePath);
+    await check('Chromium opens the owned case settings entry',
+      `!!document.querySelector(${JSON.stringify('a[href="' + settings + '"]')})`);
+    await click('a[href="' + settings + '"]');
+    await check('Chromium loads current metadata before enabling case settings',
+      "document.querySelector('h1')?.textContent === 'Case settings' && document.querySelector('input')?.value === 'Updated case'");
+    await evaluate(`(() => {
+      const field = document.querySelector('input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'My browser draft');
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+    })()`);
+    const changed = await evaluate(`(async () => {
+      const path = ${JSON.stringify('/api/v1' + casePath)};
+      const rev = await fetch(path, {cache:'no-store'});
+      const csrf = await fetch('/api/csrf').then(response => response.json());
+      const edit = await fetch(path, {method:'PATCH', headers:{
+        'Content-Type':'application/json', 'If-Match':rev.headers.get('ETag'),
+        'Command-Key':'rr15_browser_other_01', [csrf.headerName]:csrf.token
+      }, body:JSON.stringify({title:'Other saved title'})});
+      return edit.status;
+    })()`);
+    if (changed !== 200) throw new Error('Could not stage concurrent edit');
+    await press('Save details');
+    await check('Chromium exposes revision conflict and preserves the edited draft',
+      "document.querySelector('[role=alert]')?.textContent.includes('case changed') && document.querySelector('input')?.value === 'My browser draft'");
+    await press('Load latest revision');
+    await check('Chromium lets the owner review new saved metadata alongside the draft',
+      "document.body.innerText.includes('Other saved title') && document.querySelector('input')?.value === 'My browser draft'");
+    await press('Save details');
+    await check('Chromium saves the reviewed draft with the new revision',
+      "document.querySelector('[role=status]')?.textContent.includes('Change saved') && document.body.innerText.includes('My browser draft')");
+    await press('Archive case');
+    await check('Chromium archive shows authoritative read-only controls',
+      "document.body.innerText.includes('Archived · read-only') && document.querySelector('input')?.matches(':disabled')");
+    await press('Reopen case');
+    await check('Chromium reopen restores metadata editing',
+      "document.querySelector('[role=status]')?.textContent.includes('state is active') && !document.querySelector('input')?.matches(':disabled')");
+  } else if (fixture.history) {
     await verifyHistory(fixture.history,{open,check,click,evaluate,command});
   } else {
   await open(fixture.path.replace(/\/findings$/, ''));

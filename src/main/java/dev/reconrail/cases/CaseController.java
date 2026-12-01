@@ -35,8 +35,33 @@ final class CaseController {
         catch(IllegalArgumentException invalid){throw CaseProblem.notFound();}
     }
 
+    @PatchMapping(value="/cases/{caseId}", consumes=MediaType.APPLICATION_JSON_VALUE, produces=MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<?> patch(Authentication authentication, @PathVariable String caseId,
+                            @RequestHeader(value="Command-Key", required=false) String key,
+                            HttpServletRequest request, @RequestBody(required=false) byte[] body) {
+        var principal = principal(authentication);
+        UUID id;
+        try {
+            id = UUID.fromString(caseId);
+            if (!id.toString().equals(caseId)) throw CaseProblem.notFound();
+        } catch (IllegalArgumentException invalid) {
+            throw CaseProblem.notFound();
+        }
+        var tags = Collections.list(request.getHeaders(HttpHeaders.IF_MATCH));
+        var result = cases.patch(principal, id, key, tags, body);
+        if (result.replay()) return ResponseEntity.ok().body(new CaseService.Command("COMMITTED", "CASE", caseId));
+        return ResponseEntity.ok().eTag(result.view().etag()).body(result.view());
+    }
+
     @GetMapping(value="/commands/{action}/{key}",produces=MediaType.APPLICATION_JSON_VALUE)
     CaseService.Command command(Authentication authentication,@PathVariable String action,@PathVariable String key){return cases.command(principal(authentication),action,key);}
+
+    @GetMapping(value="/workspace/usage", produces=MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<CaseService.Usage> usage(Authentication authentication, HttpServletRequest request) {
+        var principal = principal(authentication);
+        if (!request.getParameterMap().isEmpty()) throw CaseProblem.malformed();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(cases.usage(principal));
+    }
 
     private static AppPrincipal principal(Authentication authentication){if(authentication==null||!(authentication.getPrincipal() instanceof AppPrincipal principal))throw new CaseProblem(401,"unauthenticated");return principal;}
 }
@@ -44,9 +69,13 @@ final class CaseController {
 @RestControllerAdvice(assignableTypes=CaseController.class)
 @Profile("auth")
 final class CaseProblems {
-    private static final Map<String,String> TITLES=Map.of(
-        "invalid_request","Invalid request","not_found","Resource unavailable","idempotency_conflict","Command conflict",
-        "invalid_cursor","Invalid cursor","quota_exceeded","Workspace quota exceeded","dependency_unavailable","Service unavailable","unauthenticated","Authentication required");
+    private static final Map<String,String> TITLES=Map.ofEntries(
+        Map.entry("invalid_request","Invalid request"),Map.entry("not_found","Resource unavailable"),
+        Map.entry("idempotency_conflict","Command conflict"),Map.entry("invalid_cursor","Invalid cursor"),
+        Map.entry("quota_exceeded","Workspace quota exceeded"),Map.entry("dependency_unavailable","Service unavailable"),
+        Map.entry("unauthenticated","Authentication required"),Map.entry("precondition_required","Reload the case and send its current revision"),
+        Map.entry("stale_resource","Case revision has changed"),Map.entry("case_not_active","Case is archived"),
+        Map.entry("busy","Case has pending or running work"));
 
     @ExceptionHandler(CaseProblem.class)
     ResponseEntity<Map<String,Object>> problem(CaseProblem problem,HttpServletRequest request){return response(problem.status(),problem.code());}

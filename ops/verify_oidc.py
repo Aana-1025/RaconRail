@@ -152,6 +152,10 @@ def verify(root,env,evidence):
                 listed=browser.get(origin+'/api/v1/cases',params={'state':'ACTIVE','pageSize':'1'},timeout=5);check('owned bounded list exposes visible page only',listed.status_code==200 and [v['id'] for v in listed.json()['items']]==[case_id] and 'total' not in listed.json())
                 foreign=other.get(origin+'/api/v1/cases/'+case_id,timeout=5);check('neighbor case detail is uniform not found',foreign.status_code==404 and foreign.json().get('code')=='not_found')
                 command=browser.get(origin+'/api/v1/commands/CREATE_CASE/rr08_case_command_0001',timeout=5);check('lost-response reconciliation resolves original effect',command.status_code==200 and command.json()=={'state':'COMMITTED','effectKind':'CASE','effectId':case_id})
+                if os.environ.get('RR_USAGE_FLOW') == '1':
+                    stage = 'workspace-usage'
+                    from verify_usage import verify_usage
+                    verify_usage(root, env, temp, evidence, origin, browser, other, check)
                 if os.environ.get('RR_INTAKE_FLOW')=='1':
                     stage='intake-flow'
                     import hashlib
@@ -200,7 +204,13 @@ def verify(root,env,evidence):
                             run_headers={'Origin':origin,'X-CSRF-TOKEN':csrf['token'],'Command-Key':'rr11_run_command_0001','Content-Type':'application/json'}
                             anonymous_run=requests.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers={'Origin':origin,'Command-Key':'rr11_anonymous_0001'},timeout=5);check('anonymous run request is denied before admission',anonymous_run.status_code in [401,403] and anonymous_run.headers.get('Content-Type','').startswith('application/problem+json') and anonymous_run.json().get('code') in ['unauthenticated','csrf_failed'])
                             missing_run_csrf=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers={'Origin':origin,'Command-Key':'rr11_missing_csrf_001'},timeout=5);check('missing CSRF denies run admission',missing_run_csrf.status_code==403)
-                            started=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers=run_headers,timeout=10);check('frozen run and durable task are atomically accepted',started.status_code==202 and started.headers.get('Location','').endswith('/'+started.json()['id']) and started.json()['inputVersionId']==input_id and started.json()['state']=='QUEUED');run_id=started.json()['id']
+                            if os.environ.get('RR_USAGE_FLOW') == '1':
+                                from verify_usage import start_with_usage_checks
+                                started = start_with_usage_checks(env, origin, origin+'/api/v1/cases/'+case_id,
+                                                                  browser, run_body, run_headers, run, check)
+                            else:
+                                started=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers=run_headers,timeout=10)
+                            check('frozen run and durable task are atomically accepted',started.status_code==202 and started.headers.get('Location','').endswith('/'+started.json()['id']) and started.json()['inputVersionId']==input_id and started.json()['state']=='QUEUED');run_id=started.json()['id']
                             replay_run=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=run_body,headers=run_headers,timeout=10);check('equal start command replays one logical run',replay_run.status_code==200 and replay_run.json()['id']==run_id)
                             changed_run=json.loads(json.dumps(run_body));changed_run['config']['flowDeclarations']['oneTime']=not findings_flow;conflict_run=browser.post(origin+'/api/v1/cases/'+case_id+'/runs',json=changed_run,headers=run_headers,timeout=10);check('changed start intent with same key is safe conflict',conflict_run.status_code==409 and conflict_run.json().get('code')=='idempotency_conflict')
                             for _ in range(100):
@@ -211,6 +221,10 @@ def verify(root,env,evidence):
                                 summary=run_status.json().get('summary',{})
                                 (evidence/'run-status.json').write_text(json.dumps(run_status.json(),indent=2)+'\n',encoding='utf-8')
                                 check('polled worker atomically publishes one complete sealed summary',run_status.status_code==200 and run_status.json()['state']=='PUBLISHED' and run_status.json()['attemptCount']==1 and summary.get('inputCounts')=={'paymentIntents':'1','charges':'1','orders':'1'} and summary.get('findingCount')=='3' and set(summary.get('checks',{}))=={'state','currency','amount'})
+                                if os.environ.get('RR_USAGE_FLOW') == '1':
+                                    usage = browser.get(origin+'/api/v1/workspace/usage', timeout=5).json()
+                                    check('published analysis releases the real run reservation and reports remaining bytes',
+                                          usage['reservedBytes']=='0' and int(usage['availableBytes'])==int(usage['quotaBytes'])-int(usage['usedBytes']))
                             else:
                                 check('polled worker owns one terminal attempt',run_status.status_code==200 and run_status.json()['state'] in ['PUBLISHED','FAILED'] and run_status.json()['attemptCount']==1)
                             run_list=browser.get(origin+'/api/v1/cases/'+case_id+'/runs',params={'pageSize':'1'},timeout=5);check('run history is bounded and authoritative',run_list.status_code==200 and [item['id'] for item in run_list.json()['items']]==[run_id] and 'total' not in run_list.json())
@@ -238,6 +252,11 @@ def verify(root,env,evidence):
                         if not any(staging.iterdir()):break
                         time.sleep(.1)
                     check('accepted rejected and malformed staging is physically removed',not any(staging.iterdir()))
+                    if os.environ.get('RR_USAGE_FLOW') == '1':
+                        stage = 'case-settings'
+                        from verify_usage import verify_case_settings
+                        verify_case_settings(root, env, temp, evidence, origin, case_id, run_id, descriptor, run_status.json(),
+                                             browser, other, check, run_body, run_headers, upload)
                 stage='case-restart';app.terminate();app.wait(timeout=15);logfile.close()
                 owned_database=env.get('RR_TEST_DB_CONTAINER','');label=run(['docker','inspect',owned_database,'--format','{{ index .Config.Labels "dev.reconrail.test" }}']);check('exit verifier targets the owned disposable database',label==owned_database)
                 exit_sql="WITH exited AS (UPDATE rr.runtime_incarnation r SET state='EXITED',updated_at=CURRENT_TIMESTAMP,row_version=row_version+1 WHERE state='READY' AND NOT EXISTS (SELECT 1 FROM rr.case_execution_slot s WHERE s.runtime_id=r.runtime_id) RETURNING 1) SELECT count(*) FROM exited;"

@@ -20,4 +20,8 @@ final class CaseProblem extends RuntimeException {
     static CaseProblem invalidCursor() { return new CaseProblem(400, "invalid_cursor"); }
     static CaseProblem quota() { return new CaseProblem(409, "quota_exceeded"); }
     static CaseProblem unavailable() { return new CaseProblem(503, "dependency_unavailable"); }
+    static CaseProblem precondition() { return new CaseProblem(428, "precondition_required"); }
+    static CaseProblem stale() { return new CaseProblem(412, "stale_resource"); }
+    static CaseProblem busy() { return new CaseProblem(409, "busy"); }
+    static CaseProblem inactive() { return new CaseProblem(409, "case_not_active"); }
 }

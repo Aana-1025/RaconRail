@@ -6,7 +6,13 @@ export type CaseView = {
   state:'ACTIVE'|'ARCHIVED';generation:string;createdAt:string;updatedAt:string;
 };
 export type CasePage = {items:CaseView[];nextCursor?:string};
+export type WorkspaceUsage = {
+  quotaBytes:string; usedBytes:string; reservedBytes:string; availableBytes:string;
+  accountingVersion:string; observedAt:string;
+};
 export type CreateCase = {title?:string;purposeContext:{purpose?:string};providerNamespace:{provider:'stripe';accountId:string;sandboxId:string;livemode:false};appNamespace:{systemId:string;environmentId:string}};
+export type PatchCase = { title?: string | null; purposeContext?: { purpose?: string }; state?: CaseView['state'] };
+export type CaseRevision = { value: CaseView; etag: string };
 export class ApiFailure extends Error { constructor(readonly status:number,readonly code:string){super(code);} }
 
 export class CaseTransport {
@@ -22,6 +28,68 @@ export class CaseTransport {
       current.throwIfAborted();
       return this.json<CaseView>(response);
     });
+  }
+  usage(signal?:AbortSignal):Promise<WorkspaceUsage>{
+    return this.session.privateRead(signal, async current => {
+      const response = await this.request('/api/v1/workspace/usage',
+        {credentials:'same-origin',cache:'no-store',signal:current});
+      current.throwIfAborted();
+      return this.json<WorkspaceUsage>(response);
+    });
+  }
+  revision(id: string, signal?: AbortSignal): Promise<CaseRevision> {
+    return this.session.privateRead(signal, async current =>
+      this.withRevision(await this.request('/api/v1/cases/' + encodeURIComponent(id),
+        { credentials: 'same-origin', cache: 'no-store', signal: current }), current));
+  }
+  patch(id: string, change: PatchCase, etag: string, key: string, signal?: AbortSignal): Promise<CaseRevision> {
+    return this.session.privateRead(signal, async current => {
+      const csrf = await this.json<{ token: string; headerName: string }>(await this.request('/api/csrf',
+        { credentials: 'same-origin', cache: 'no-store', signal: current }));
+      current.throwIfAborted();
+      if (csrf.headerName !== 'X-CSRF-TOKEN') throw new ApiFailure(503, 'dependency_unavailable');
+      let response: Response;
+      try {
+        response = await this.request('/api/v1/cases/' + encodeURIComponent(id), {
+          method: 'PATCH', credentials: 'same-origin', cache: 'no-store', signal: current,
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf.token, 'If-Match': etag, 'Command-Key': key },
+          body: JSON.stringify(change),
+        });
+      } catch {
+        current.throwIfAborted();
+        return this.reconcilePatch(id, key, current);
+      }
+      current.throwIfAborted();
+      if (response.status >= 500) return this.reconcilePatch(id, key, current);
+      if (response.ok && !response.headers.has('ETag')) {
+        const effect = await this.json<{ state: string; effectKind: string; effectId?: string }>(response);
+        if (effect.state === 'COMMITTED' && effect.effectKind === 'CASE' && effect.effectId === id)
+          return this.revision(id, current);
+        throw new ApiFailure(503, 'command_pending');
+      }
+      return this.withRevision(response, current);
+    });
+  }
+  private async reconcilePatch(id: string, key: string, signal: AbortSignal): Promise<CaseRevision> {
+    try {
+      const response = await this.request('/api/v1/commands/PATCH_CASE/' + encodeURIComponent(key),
+        { credentials: 'same-origin', cache: 'no-store', signal });
+      signal.throwIfAborted();
+      const effect = await this.json<{ state: string; effectKind: string; effectId?: string }>(response);
+      if (effect.state === 'COMMITTED' && effect.effectKind === 'CASE' && effect.effectId === id)
+        return await this.revision(id, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof ApiFailure && error.status === 401) throw error;
+    }
+    throw new ApiFailure(503, 'command_pending');
+  }
+  private async withRevision(response: Response, signal: AbortSignal): Promise<CaseRevision> {
+    signal.throwIfAborted();
+    const value = await this.json<CaseView>(response);
+    const etag = response.headers.get('ETag');
+    if (!etag || !/^"[A-Za-z0-9_-]+"$/.test(etag)) throw new ApiFailure(503, 'dependency_unavailable');
+    return { value, etag };
   }
   async create(command:CreateCase,key:string):Promise<CaseView>{
     const csrf=await this.json<{token:string;headerName:string}>(await this.request('/api/csrf',{credentials:'same-origin',cache:'no-store'}));

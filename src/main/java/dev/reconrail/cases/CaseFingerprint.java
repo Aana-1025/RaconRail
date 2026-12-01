@@ -7,7 +7,7 @@ import java.security.*;
 import java.util.Map;
 import java.util.UUID;
 
-/** Exact endpoint-specific CanonicalRecordV1 layout for Command:CREATE_CASE. */
+/** Exact endpoint-specific CanonicalRecordV1 layouts for case commands. */
 final class CaseFingerprint {
     static final String VERSION = "FingerprintV1";
     private CaseFingerprint() {}
@@ -21,6 +21,34 @@ final class CaseFingerprint {
             out.writeByte(0); out.writeByte(0); out.writeByte(0);
             if (command.title() == null) out.writeByte(0); else text(out, command.title());
             purpose(out, command.purposeContext()); provider(out, command.providerNamespace()); app(out, command.appNamespace());
+            return MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray());
+        } catch (IOException | GeneralSecurityException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    static byte[] patch(AppPrincipal principal, UUID caseId, long generation, String etag, CaseJson.Patch command) {
+        try {
+            var bytes = new ByteArrayOutputStream();
+            var out = new DataOutputStream(bytes);
+            out.write("rr.command.v1".getBytes(StandardCharsets.US_ASCII));
+            out.writeByte(0);
+            out.writeInt(1);
+            out.writeInt(10);
+            uuid(out, principal.accountId());
+            integer(out, principal.generation());
+            text(out, "v1");
+            text(out, "PATCH_CASE");
+            uuid(out, caseId);
+            integer(out, generation);
+            text(out, etag);
+            if (!command.hasTitle()) out.writeByte(0);
+            else if (command.title() == null) out.writeByte(1);
+            else text(out, command.title());
+            if (command.purposeContext() == null) out.writeByte(0);
+            else purpose(out, command.purposeContext());
+            if (command.state() == null) out.writeByte(0);
+            else text(out, command.state());
             return MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray());
         } catch (IOException | GeneralSecurityException error) {
             throw new IllegalStateException(error);

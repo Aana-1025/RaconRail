@@ -188,6 +188,9 @@
     },
     "history-integration": {
       "argv": ["{python}","ops/verify_history.py"]
+    },
+    "usage-integration": {
+      "argv": ["{python}","ops/verify_usage.py"]
     }
   },
   "task_suites": {
@@ -494,6 +497,26 @@
       "ui": {
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","history-integration"]
+      }
+    },
+    "RR-15.2": {
+      "pg": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","usage-integration"],
+        "scope": "Owned logical accounting snapshot and Account usage view against disposable PostgreSQL, Keycloak and Chromium"
+      }
+    },
+    "RR-15": {
+      "pg": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","usage-integration"],
+        "scope": "Case revision, archive and reopen, exact charged deltas and owned usage against PostgreSQL, Keycloak and Chromium"
+      }
+    },
+    "RR-15.1": {
+      "pg": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","usage-integration"]
       }
     }
   }

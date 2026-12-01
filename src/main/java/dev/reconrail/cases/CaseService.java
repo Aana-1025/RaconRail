@@ -8,9 +8,11 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.context.annotation.Profile;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
@@ -23,9 +25,13 @@ final class CaseService {
     }
     record Page(List<View> items, @JsonInclude(JsonInclude.Include.NON_NULL) String nextCursor) {}
     record Created(View view, boolean replay) {}
+    record Patched(View view, boolean replay) {}
     record Command(String state,String effectKind,String effectId) {}
+    record Usage(String quotaBytes, String usedBytes, String reservedBytes, String availableBytes,
+                 String accountingVersion, Instant observedAt) {}
 
     private static final long WORKSPACE_LIMIT=524_288_000L;
+    private static final String PATCH_CASE = "PATCH_CASE";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final Clock clock;
@@ -89,11 +95,153 @@ final class CaseService {
         return transaction.execute(status->{limits();setWorkspace(principal.workspaceId());requireActiveRead(principal);return readCase(principal,caseId);});
     }
 
+    Patched patch(AppPrincipal principal, UUID caseId, String key, List<String> tags, byte[] body) {
+        try {
+            return transaction.execute(status -> patchTx(principal, caseId, key, tags, body));
+        } catch (DataAccessException | TransactionException failure) {
+            throw CaseProblem.unavailable();
+        }
+    }
+
+    private Patched patchTx(AppPrincipal principal, UUID caseId, String key, List<String> tags, byte[] body) {
+        limits();
+        setWorkspace(principal.workspaceId());
+        var scoped = readCase(principal, caseId);
+        if (tags.isEmpty()) throw CaseProblem.precondition();
+        if (tags.size() != 1 || !tags.getFirst().matches("\"[A-Za-z0-9_-]+\"")) throw CaseProblem.malformed();
+        String tag = tags.getFirst();
+        commandKey(key);
+        var patch = CaseJson.patch(body);
+        long generation = Long.parseLong(scoped.generation());
+        byte[] fingerprint = CaseFingerprint.patch(principal, caseId, generation, tag, patch);
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        int inserted = jdbc.update("""
+            INSERT INTO rr.command_effect(account_id, account_generation, action, client_key, fingerprint_version,
+              fingerprint, effect_id, effect_kind, outcome_code, created_at)
+            VALUES (?, ?, 'PATCH_CASE', ?, ?, ?, ?, 'CASE', 'UPDATED', ?)
+            ON CONFLICT(account_id, account_generation, action, client_key) DO NOTHING
+            """, principal.accountId(), principal.generation(), key, CaseFingerprint.VERSION, fingerprint,
+            caseId, Timestamp.from(now));
+        if (inserted == 0) {
+            requireActiveRead(principal);
+            var current = readCase(principal, caseId);
+            if (!current.generation().equals(scoped.generation())) throw CaseProblem.notFound();
+            var rows = effect(principal, PATCH_CASE, key);
+            if (rows.size() != 1) throw CaseProblem.unavailable();
+            var receipt = rows.getFirst();
+            if (!caseId.equals(receipt.get("effect_id")) || !"CASE".equals(receipt.get("effect_kind"))
+                || !CaseFingerprint.VERSION.equals(receipt.get("fingerprint_version"))
+                || !MessageDigest.isEqual(fingerprint, (byte[]) receipt.get("fingerprint"))) throw CaseProblem.conflict();
+            return new Patched(current, true);
+        }
+
+        // The command insert takes a foreign-key key-share lock on the account.
+        // A non-key update lock serializes authority changes without upgrading that lock to FOR UPDATE.
+        var active = jdbc.queryForList("""
+            SELECT account_id FROM rr.account
+            WHERE account_id=? AND generation=? AND state='ACTIVE' FOR NO KEY UPDATE
+            """, principal.accountId(), principal.generation());
+        if (active.size() != 1) throw CaseProblem.notFound();
+        var workspace = jdbc.queryForMap("""
+            SELECT used_bytes, reserved_bytes FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE
+            """, principal.workspaceId(), principal.accountId());
+        var locked = jdbc.queryForList("""
+            SELECT purpose_context IS NULL AS missing_purpose FROM rr.case_record
+            WHERE workspace_id=? AND case_id=? AND generation=? AND state IN ('ACTIVE','ARCHIVED') FOR UPDATE
+            """, principal.workspaceId(), caseId, generation);
+        if (locked.size() != 1) throw CaseProblem.notFound();
+        var current = readCase(principal, caseId);
+        if (!tag.equals(current.etag())) throw CaseProblem.stale();
+        String state = patch.state() == null ? current.state() : patch.state();
+        if ("ARCHIVED".equals(current.state()) && "ARCHIVED".equals(state)) throw CaseProblem.inactive();
+        if ("ACTIVE".equals(current.state()) && "ARCHIVED".equals(state) && busy(principal.workspaceId(), caseId))
+            throw CaseProblem.busy();
+
+        var oldPurpose = Boolean.TRUE.equals(locked.getFirst().get("missing_purpose")) ? null : current.purposeContext();
+        var purpose = patch.purposeContext() == null ? oldPurpose : patch.purposeContext();
+        String title = patch.hasTitle() ? patch.title() : current.title();
+        updateCaseAccounting(principal, caseId, generation, current, state, title, oldPurpose, purpose,
+            key, fingerprint, now, workspace);
+        if (jdbc.update("""
+            UPDATE rr.case_record SET title=?, purpose_context=?::jsonb, state=?, updated_at=?, row_version=row_version+1
+            WHERE workspace_id=? AND case_id=? AND generation=? AND row_version=?
+            """, title, purpose == null ? null : CaseJson.canonicalJson(purpose), state, Timestamp.from(now),
+            principal.workspaceId(), caseId, generation, current.revision()) != 1) throw CaseProblem.unavailable();
+        return new Patched(readCase(principal, caseId), false);
+    }
+
+    private boolean busy(UUID workspace, UUID caseId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+            SELECT EXISTS (SELECT 1 FROM rr.intake WHERE workspace_id=? AND case_id=?
+                AND (slot_held OR state IN ('RECEIVING','VALIDATION_PENDING','VALIDATING','VALIDATED')))
+                OR EXISTS (SELECT 1 FROM rr.analysis_run WHERE workspace_id=? AND case_id=? AND terminal_at IS NULL)
+                OR EXISTS (SELECT 1 FROM rr.case_execution_slot WHERE workspace_id=? AND case_id=? AND owner_run_id IS NOT NULL)
+            """, Boolean.class, workspace, caseId, workspace, caseId, workspace, caseId));
+    }
+
+    private void updateCaseAccounting(AppPrincipal principal, UUID caseId, long generation, View current,
+            String state, String title, Map<String, Object> oldPurpose, Map<String, Object> purpose,
+            String key, byte[] fingerprint, Instant now, Map<String, Object> workspace) {
+        UUID workspaceId = principal.workspaceId();
+        var namespaces = current.namespaces();
+        long previous = CaseAccounting.caseRow(workspaceId, caseId, current.state(), generation, current.title(),
+            oldPurpose, namespaces.provider(), namespaces.application(), current.createdAt(), current.updatedAt());
+        long updated = CaseAccounting.caseRow(workspaceId, caseId, state, generation, title, purpose,
+            namespaces.provider(), namespaces.application(), current.createdAt(), now);
+        long receipt = CaseAccounting.commandRow(principal.accountId(), principal.generation(), PATCH_CASE, key,
+            fingerprint, caseId, "UPDATED", now);
+        long delta = updated - previous + receipt;
+        long used = ((Number) workspace.get("used_bytes")).longValue(), reserved = ((Number) workspace.get("reserved_bytes")).longValue();
+        if (delta > WORKSPACE_LIMIT - used - reserved) throw CaseProblem.quota();
+        if (jdbc.update("""
+            UPDATE rr.quota_allocation SET charged_bytes=?, updated_at=?, row_version=row_version+1
+            WHERE workspace_id=? AND case_id=? AND resource_kind='CASE' AND resource_id=?
+              AND state='CHARGED' AND charged_bytes=? AND codec_version=?
+            """, updated, Timestamp.from(now), workspaceId, caseId, caseId, previous, CaseAccounting.VERSION) != 1)
+            throw CaseProblem.unavailable();
+        var resource = CaseAccounting.patchResourceId(principal.accountId(), principal.generation(), key);
+        allocation(workspaceId, caseId, UUID.randomUUID(), "PATCH_CASE_EFFECT", resource, receipt, now);
+        if (jdbc.update("""
+            UPDATE rr.workspace SET used_bytes=used_bytes+?, updated_at=?, row_version=row_version+1
+            WHERE workspace_id=? AND account_id=?
+            """, delta, Timestamp.from(now), workspaceId, principal.accountId()) != 1) throw CaseProblem.unavailable();
+    }
+
+    Usage usage(AppPrincipal principal) {
+        try {
+            return transaction.execute(status -> {
+                limits();
+                setWorkspace(principal.workspaceId());
+                var rows = jdbc.query("""
+                    SELECT w.used_bytes, w.reserved_bytes, statement_timestamp() AS observed_at
+                    FROM rr.workspace w
+                    JOIN rr.account a ON a.account_id = w.account_id
+                    WHERE w.workspace_id = ? AND a.account_id = ? AND a.generation = ? AND a.state = 'ACTIVE'
+                    """, (rs, row) -> {
+                        long used = rs.getLong("used_bytes");
+                        long reserved = rs.getLong("reserved_bytes");
+                        // Subtract in stages to keep the calculation within int64 even at its limits.
+                        long available = Math.max(0, Math.max(0, WORKSPACE_LIMIT - used) - reserved);
+                        return new Usage(Long.toString(WORKSPACE_LIMIT), Long.toString(used),
+                            Long.toString(reserved), Long.toString(available), CaseAccounting.VERSION,
+                            rs.getTimestamp("observed_at").toInstant());
+                    }, principal.workspaceId(), principal.accountId(), principal.generation());
+                if (rows.size() != 1) throw CaseProblem.notFound();
+                return rows.getFirst();
+            });
+        } catch (DataAccessException | TransactionException failure) {
+            throw CaseProblem.unavailable();
+        }
+    }
+
     Command command(AppPrincipal principal,String action,String key) {
-        if(!Set.of("CREATE_CASE","UPLOAD_INTAKE","START_RUN").contains(action))throw CaseProblem.notFound();commandKey(key);
+        if(!Set.of("CREATE_CASE","UPLOAD_INTAKE","START_RUN",PATCH_CASE).contains(action))throw CaseProblem.notFound();commandKey(key);
         return transaction.execute(status->{limits();setWorkspace(principal.workspaceId());
             requireActiveRead(principal);
-            var rows=effect(principal,action,key);if(rows.isEmpty())throw CaseProblem.notFound();var row=rows.getFirst();return new Command("COMMITTED",(String)row.get("effect_kind"),((UUID)row.get("effect_id")).toString());
+            var rows=effect(principal,action,key);if(rows.isEmpty())throw CaseProblem.notFound();var row=rows.getFirst();
+            UUID effectId = (UUID) row.get("effect_id");
+            if (PATCH_CASE.equals(action)) readCase(principal, effectId);
+            return new Command("COMMITTED",(String)row.get("effect_kind"),effectId.toString());
         });
     }
 

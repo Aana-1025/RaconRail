@@ -45,5 +45,119 @@ class CaseJdbcIT {
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM rr.command_effect WHERE account_id=? AND action='CREATE_CASE' AND client_key='concurrent_key_01'",Integer.class,account));assertEquals(1,scoped("SELECT count(*) FROM rr.case_record WHERE workspace_id=?",Integer.class,workspace));
     }
 
+    @Test void usageSnapshotIsOwnedAndSeesOnlyCommittedReservations() {
+        cases.create(principal,"usage_case_key_01",input("Usage"));
+        var before = cases.usage(principal);
+        long used = Long.parseLong(before.usedBytes());
+        long quota = 524_288_000L;
+        assertEquals("524288000", before.quotaBytes());
+        assertEquals("0", before.reservedBytes());
+        assertEquals(Long.toString(quota-used), before.availableBytes());
+        assertEquals("AccountingCodecV1", before.accountingVersion());
+        assertEquals("0", cases.usage(other).usedBytes());
+        var foreignWorkspace = new AppPrincipal(account,otherWorkspace,1,clock.instant(),clock.instant(),clock.instant());
+        assertEquals(404, assertThrows(CaseProblem.class, () -> cases.usage(foreignWorkspace)).status());
+
+        var tx = new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(pool));
+        try (var reader = Executors.newVirtualThreadPerTaskExecutor()) {
+            tx.executeWithoutResult(status -> {
+                jdbc.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());
+                jdbc.update("UPDATE rr.workspace SET reserved_bytes=? WHERE workspace_id=?", quota-used, workspace);
+                try {
+                    var concurrent = reader.submit(() -> cases.usage(principal)).get(2,TimeUnit.SECONDS);
+                    assertEquals(before.usedBytes(),concurrent.usedBytes());
+                    assertEquals(before.reservedBytes(),concurrent.reservedBytes());
+                    assertEquals(before.availableBytes(),concurrent.availableBytes());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                } catch (ExecutionException | TimeoutException failure) {
+                    throw new AssertionError(failure);
+                }
+            });
+        }
+        var reserved = cases.usage(principal);
+        assertEquals(before.usedBytes(), reserved.usedBytes());
+        assertEquals(Long.toString(quota-used), reserved.reservedBytes());
+        assertEquals("0", reserved.availableBytes());
+        assertFalse(reserved.observedAt().isBefore(before.observedAt()));
+        tx.executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());
+            jdbc.update("UPDATE rr.workspace SET used_bytes=used_bytes+17,reserved_bytes=0 WHERE workspace_id=?", workspace);
+        });
+        var released = cases.usage(principal);
+        assertEquals(Long.toString(used+17), released.usedBytes());
+        assertEquals("0", released.reservedBytes());
+        assertEquals(Long.toString(quota-used-17), released.availableBytes());
+
+        jdbc.update("UPDATE rr.account SET generation=generation+1 WHERE account_id=?",account);
+        assertEquals(404, assertThrows(CaseProblem.class, () -> cases.usage(principal)).status());
+    }
+
+    @Test void archiveRejectsHeldIntakeAndQuotaFailureWithoutRetainingAnEffect() {
+        var original = cases.create(principal,"busy_case_key_001",input("Busy")).view();
+        UUID id = UUID.fromString(original.id()), intake = UUID.randomUUID();
+        var tx = new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(pool));
+        tx.executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());
+            jdbc.update("""
+                INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,temporary_handle,
+                  received_bytes,slot_held,receipt_account_generation,receipt_case_generation,provider_sha256,application_sha256)
+                VALUES(?,?,?,'RECEIVING',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP+interval '1 hour',?,0,true,1,1,?,?)
+                """,workspace,id,intake,UUID.randomUUID(),new byte[32],new byte[32]);
+        });
+        String key = "busy_archive_key_01";
+        assertEquals("busy", assertThrows(CaseProblem.class, () -> archive(original,key)).code());
+        assertEquals(original, cases.detail(principal,id));
+        assertEquals(404, assertThrows(CaseProblem.class, () -> cases.command(principal,"PATCH_CASE",key)).status());
+        tx.executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());
+            jdbc.update("UPDATE rr.intake SET slot_held=false,state='EXPIRED' WHERE workspace_id=? AND intake_id=?",workspace,intake);
+            jdbc.update("UPDATE rr.workspace SET reserved_bytes=524288000-used_bytes WHERE workspace_id=?",workspace);
+        });
+        assertEquals("quota_exceeded", assertThrows(CaseProblem.class, () -> archive(original,key)).code());
+        assertEquals(original,cases.detail(principal,id));
+        assertEquals(404, assertThrows(CaseProblem.class, () -> cases.command(principal,"PATCH_CASE",key)).status());
+        tx.executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());
+            jdbc.update("UPDATE rr.workspace SET reserved_bytes=0 WHERE workspace_id=?",workspace);
+        });
+        var archived = archive(original,key);
+        assertFalse(archived.replay());
+        assertEquals("ARCHIVED",archived.view().state());
+        assertTrue(archive(original,key).replay());
+        Long used = scoped("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,workspace);
+        assertEquals(used,scoped("SELECT sum(charged_bytes) FROM rr.quota_allocation WHERE workspace_id=?",Long.class,workspace));
+        assertEquals(3,scoped("SELECT count(*) FROM rr.quota_allocation WHERE workspace_id=?",Integer.class,workspace));
+    }
+
+    @Test void twoWritersWithOneRevisionCommitAtMostOneCaseChange() throws Exception {
+        var original = cases.create(principal,"race_case_key_001",input("Race")).view();
+        var start = new CountDownLatch(1);
+        try (var writers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var archive = writers.submit(() -> {
+                start.await();
+                try { archive(original,"race_archive_key_01"); return 200; }
+                catch (CaseProblem failure) { return failure.status(); }
+            });
+            var edit = writers.submit(() -> {
+                start.await();
+                try {
+                    cases.patch(principal,UUID.fromString(original.id()),"race_edit_key_0001",List.of(original.etag()),
+                        "{\"title\":\"New title\"}".getBytes());
+                    return 200;
+                } catch (CaseProblem failure) { return failure.status(); }
+            });
+            start.countDown();
+            assertEquals(Set.of(200,412), Set.of(archive.get(5,TimeUnit.SECONDS), edit.get(5,TimeUnit.SECONDS)));
+        }
+        assertEquals(original.revision()+1, cases.detail(principal,UUID.fromString(original.id())).revision());
+    }
+
+    private CaseService.Patched archive(CaseService.View original, String key) {
+        return cases.patch(principal,UUID.fromString(original.id()),key,List.of(original.etag()),
+            "{\"state\":\"ARCHIVED\"}".getBytes());
+    }
+
     private <T>T scoped(String sql,Class<T> type,Object...args){return new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(pool)).execute(s->{jdbc.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());return jdbc.queryForObject(sql,type,args);});}
 }

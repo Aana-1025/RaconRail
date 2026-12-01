@@ -33,6 +33,22 @@ class CaseCodecTest {
         assertEquals(AccountingCodec.encode("rr.command_effect",effect).totalBytes(),CaseAccounting.commandRow(ACCOUNT,7,"command_key_0001",fingerprint,CASE,NOW));
     }
 
+    @Test void patchFingerprintDistinguishesOmittedAndNullTitleAndUsesExactRevision() {
+        var principal = new AppPrincipal(ACCOUNT,WORKSPACE,7,NOW,NOW,NOW);
+        String tag = "\"case-" + CASE + "-4\"";
+        var patch = CaseJson.patch("{\"title\":null,\"purposeContext\":{},\"state\":\"ARCHIVED\"}".getBytes());
+        Map<String,Object> command = new LinkedHashMap<>();
+        command.put("accountId",ACCOUNT.toString()); command.put("accountGeneration","7");
+        command.put("apiVersion","v1"); command.put("action","PATCH_CASE"); command.put("caseId",CASE.toString());
+        command.put("caseGeneration","1"); command.put("expectedRevision",tag); command.put("title",null);
+        command.put("purposeContext",Map.of()); command.put("state","ARCHIVED");
+        assertArrayEquals(sha256(CanonicalCodec.encode("rr.command.v1","Command:PATCH_CASE",command)),
+            CaseFingerprint.patch(principal,CASE,1,tag,patch));
+        var omitted = CaseJson.patch("{\"purposeContext\":{},\"state\":\"ARCHIVED\"}".getBytes());
+        assertFalse(Arrays.equals(CaseFingerprint.patch(principal,CASE,1,tag,patch),
+            CaseFingerprint.patch(principal,CASE,1,tag,omitted)));
+    }
+
     @Test void strictCreateRejectsDuplicateUnknownLiveAndUtf8Overflow(){
         assertEquals("invalid_request",assertThrows(CaseProblem.class,()->CaseJson.create("{\"purposeContext\":{},\"purposeContext\":{},\"providerNamespace\":{},\"appNamespace\":{}}".getBytes())).code());
         assertThrows(CaseProblem.class,()->CaseJson.create("{\"purposeContext\":{},\"providerNamespace\":{\"provider\":\"stripe\",\"accountId\":\"a\",\"sandboxId\":\"s\",\"livemode\":true},\"appNamespace\":{\"systemId\":\"x\",\"environmentId\":\"y\"}}".getBytes()));

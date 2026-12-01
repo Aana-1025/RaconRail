@@ -16,6 +16,8 @@ import { RunTransport } from './run-transport';
 import { RunReviewPage, RunStatusPage } from './runs';
 import { FindingsPage } from './findings';
 import { HistoryPage, ComparePage } from './history';
+import { WorkspaceUsagePage } from './workspace-usage';
+import { CaseSettingsPage } from './case-settings';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 const sessionTransport = new SessionTransport(()=>{queryClient.clear();});
@@ -31,6 +33,7 @@ const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/cases', element: <PrivateRoute transport={sessionTransport}><CasesHome api={caseTransport}/></PrivateRoute> },
   { path: '/cases/new', element: <PrivateRoute transport={sessionTransport}><CreateCasePage api={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId', element: <PrivateRoute transport={sessionTransport}><CaseDetailPage api={caseTransport}/></PrivateRoute> },
+  { path: '/cases/:caseId/settings', element: <PrivateRoute transport={sessionTransport}><CaseSettingsPage api={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/history', element: <PrivateRoute transport={sessionTransport}><HistoryPage inputs={inputTransport} runs={runTransport} cases={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/compare', element: <PrivateRoute transport={sessionTransport}><ComparePage inputs={inputTransport} runs={runTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/intakes', element: <PrivateRoute transport={sessionTransport}><IntakePage api={intakeTransport}/></PrivateRoute> },
@@ -40,7 +43,8 @@ const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/cases/:caseId/inputs/:inputId/review', element: <PrivateRoute transport={sessionTransport}><RunReviewPage inputs={inputTransport} runs={runTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/runs/:runId', element: <PrivateRoute transport={sessionTransport}><RunStatusPage runs={runTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/runs/:runId/findings/:findingId?', element: <PrivateRoute transport={sessionTransport}><FindingsPage runs={runTransport} cases={caseTransport}/></PrivateRoute> },
-  ...['/account', '/closure-status'].map(path => ({path, element: <Unavailable/>})),
+  { path: '/account', element: <PrivateRoute transport={sessionTransport}><WorkspaceUsagePage api={caseTransport}/></PrivateRoute> },
+  { path: '/closure-status', element: <Unavailable/> },
   { path: '*', element: <MissingPage/> },
 ]}]);
 ReactDOM.createRoot(document.getElementById('root')!).render(

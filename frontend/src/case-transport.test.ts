@@ -22,4 +22,15 @@ describe('private case transport',()=>{
     const clear=vi.fn();const request=vi.fn().mockResolvedValue(new Response(JSON.stringify({code:'unauthenticated'}),{status:401,headers:{'content-type':'application/problem+json'}}));const session=new SessionTransport(clear,request);const api=new CaseTransport(session,request);
     await expect(api.list('ACTIVE')).rejects.toMatchObject({status:401,code:'unauthenticated'});expect(clear).toHaveBeenCalledOnce();
   });
+  it('denies a late successful usage snapshot after the session is invalidated', async () => {
+    let respond!: (response: Response) => void;
+    const request = vi.fn(() => new Promise<Response>(resolve => { respond = resolve; }));
+    const session = new SessionTransport(vi.fn(), request);
+    const pending = new CaseTransport(session, request).usage();
+    expect(request).toHaveBeenCalledWith('/api/v1/workspace/usage',
+      expect.objectContaining({ credentials: 'same-origin', cache: 'no-store' }));
+    session.invalidate();
+    respond(Response.json({ usedBytes: '100' }));
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
 });

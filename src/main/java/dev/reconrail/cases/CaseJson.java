@@ -16,6 +16,7 @@ final class CaseJson {
 
     record Create(String title, Map<String,Object> purposeContext,
                   Map<String,Object> providerNamespace, Map<String,Object> appNamespace) {}
+    record Patch(boolean hasTitle, String title, Map<String,Object> purposeContext, String state) {}
 
     private CaseJson() {}
 
@@ -25,9 +26,7 @@ final class CaseJson {
         if (!root.containsKey("purposeContext") || !root.containsKey("providerNamespace") || !root.containsKey("appNamespace")) throw CaseProblem.invalid();
         String title = root.containsKey("title") ? text(root.get("title"), 1024, true) : null;
 
-        Map<String,Object> purpose = object(root.get("purposeContext"));
-        fields(purpose, Set.of("purpose"));
-        if (purpose.containsKey("purpose")) text(purpose.get("purpose"), 1024, true);
+        Map<String,Object> purpose = purposeContext(root.get("purposeContext"));
 
         Map<String,Object> provider = object(root.get("providerNamespace"));
         fields(provider, Set.of("provider", "accountId", "sandboxId", "livemode"));
@@ -40,6 +39,24 @@ final class CaseJson {
         if (!app.keySet().equals(Set.of("systemId", "environmentId"))) throw CaseProblem.invalid();
         text(app.get("systemId"), 255, false); text(app.get("environmentId"), 255, false);
         return new Create(title, purpose, provider, app);
+    }
+
+    static Patch patch(byte[] bytes) {
+        Map<String,Object> root = object(parse(bytes));
+        fields(root, Set.of("title", "purposeContext", "state"));
+        if (root.isEmpty()) throw CaseProblem.invalid();
+        Object title = root.get("title");
+        String state = root.containsKey("state") ? text(root.get("state"), 8, false) : null;
+        if (state != null && !"ACTIVE".equals(state) && !"ARCHIVED".equals(state)) throw CaseProblem.invalid();
+        return new Patch(root.containsKey("title"), title == null ? null : text(title, 1024, true),
+            root.containsKey("purposeContext") ? purposeContext(root.get("purposeContext")) : null, state);
+    }
+
+    private static Map<String,Object> purposeContext(Object value) {
+        Map<String,Object> purpose = object(value);
+        fields(purpose, Set.of("purpose"));
+        if (purpose.containsKey("purpose")) text(purpose.get("purpose"), 1024, true);
+        return purpose;
     }
 
     static Map<String,Object> databaseObject(String json) {
