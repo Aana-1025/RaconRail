@@ -185,6 +185,9 @@
     },
     "findings-integration": {
       "argv": ["{python}","ops/verify_findings.py"]
+    },
+    "history-integration": {
+      "argv": ["{python}","ops/verify_history.py"]
     }
   },
   "task_suites": {
@@ -472,6 +475,25 @@
       "ui": {
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","findings-integration"]
+      }
+    },
+    "RR-14": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","history-integration"],
+        "scope": "Frozen history, published-only comparison and exact rerun against disposable PostgreSQL, Keycloak, HTTP and Chromium"
+      }
+    },
+    "RR-14.1": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","history-integration"]
+      }
+    },
+    "RR-14.2": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","history-integration"]
       }
     }
   }

@@ -8,7 +8,7 @@ export type RunConfig={graceUs?:string|null;freshnessLimitUs?:string|null;flowDe
 export type RunState='QUEUED'|'RUNNING'|'RETRY_WAIT'|'PUBLISHED'|'FAILED'|'EXPIRED'|'SUPPRESSED';
 export type CheckCounts={eligible:string;consistent:string;discrepancy:string;moreEvidenceNeeded:string;unsupported:string;ambiguous:string};
 export type RunSummary={inputCounts:{paymentIntents:string;charges:string;orders:string};checks:{state:CheckCounts;currency:CheckCounts;amount:CheckCounts};findingCount:string;qualifiers:string[]};
-export type RunView={id:string;inputVersionId:string;rulesVersion:string;currencyVersion:string;normalizerVersion:string;configDigest:string;referenceAt:string;state:RunState;attemptCount:number;requestedAt:string;deadlineAt:string;summary?:RunSummary};
+export type RunView={id:string;inputVersionId:string;rulesVersion:string;currencyVersion:string;normalizerVersion:string;configDigest:string;referenceAt:string;state:RunState;attemptCount:number;requestedAt:string;deadlineAt:string;summary?:RunSummary;frozenConfig?:RunConfig};
 export type RunPage={items:RunView[];nextCursor?:string};
 export const classifications = ['CONSISTENT','DISCREPANCY','MORE_EVIDENCE_NEEDED','UNSUPPORTED','AMBIGUOUS'] as const;
 export const ruleIds = ['DOM-F-001','DOM-F-002','DOM-F-003'] as const;
@@ -34,13 +34,55 @@ const hex=(bytes:ArrayBuffer)=>Array.from(new Uint8Array(bytes),v=>v.toString(16
 
 export class RunTransport{
   constructor(private session:SessionTransport,private request:typeof fetch=(input,init)=>fetch(input,init)){}
-  async start(caseId:string,input:InputView,config:RunConfig,key:string=crypto.randomUUID()):Promise<RunView>{
-    const review={inputVersionId:input.id,inputDigests:input.digests,normalizerVersion:input.versions.normalizerVersion,namespaces:input.namespaces,captureContext:input.captureContext,rulesVersion:'stripe-card-order-v1',currencyVersion:'rr-currency-v1',config};
-    const reviewBytes=canonical('rr.review.v1','Review',review,layouts);const reviewDigest=await crypto.subtle.digest('SHA-256',reviewBytes.slice().buffer as ArrayBuffer).then(hex);
-    const body={inputVersionId:input.id,inputDigests:input.digests,reviewDigest,rulesVersion:'stripe-card-order-v1',currencyVersion:'rr-currency-v1',normalizerVersion:input.versions.normalizerVersion,config};
-    const csrf=await this.json<{token:string;headerName:string}>(await this.request('/api/csrf',{credentials:'same-origin',cache:'no-store'}));if(csrf.headerName!=='X-CSRF-TOKEN')throw new ApiFailure(503,'dependency_unavailable');
-    try{return await this.json<RunView>(await this.request(`/api/v1/cases/${encodeURIComponent(caseId)}/runs`,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','Command-Key':key,'X-CSRF-TOKEN':csrf.token},body:JSON.stringify(body)}));}
-    catch(error){if(error instanceof ApiFailure)throw error;try{const effect=await this.json<{state:string;effectKind:string;effectId?:string}>(await this.request(`/api/v1/commands/START_RUN/${encodeURIComponent(key)}`,{credentials:'same-origin',cache:'no-store'}));if(effect.state==='COMMITTED'&&effect.effectKind==='RUN'&&effect.effectId)return this.detail(caseId,effect.effectId);}catch(reconcile){if(reconcile instanceof ApiFailure&&reconcile.status!==404)throw reconcile;}throw new ApiFailure(503,'command_pending');}
+  start(caseId:string,input:InputView,config:RunConfig,key:string=crypto.randomUUID()):Promise<RunView> {
+    return this.submit(caseId,input,config,key,{rulesVersion:'stripe-card-order-v1',currencyVersion:'rr-currency-v1'});
+  }
+  rerun(caseId:string,input:InputView,run:RunView,key:string,signal:AbortSignal):Promise<RunView> {
+    if (!run.frozenConfig || input.id !== run.inputVersionId || input.versions.normalizerVersion !== run.normalizerVersion) {
+      throw new ApiFailure(409,'invalid_frozen_run');
+    }
+    return this.submit(caseId,input,run.frozenConfig,key,{
+      rulesVersion:run.rulesVersion,currencyVersion:run.currencyVersion,referenceAt:run.referenceAt,
+    },signal);
+  }
+  private submit(caseId:string,input:InputView,config:RunConfig,key:string,
+    versions:{rulesVersion:string;currencyVersion:string;referenceAt?:string},signal?:AbortSignal) {
+    return this.session.privateRead(signal,async current => {
+      const intent={inputVersionId:input.id,inputDigests:input.digests,normalizerVersion:input.versions.normalizerVersion,...versions,config};
+      const review={...intent,namespaces:input.namespaces,captureContext:input.captureContext};
+      const bytes=canonical('rr.review.v1','Review',review,layouts);
+      const reviewDigest=await crypto.subtle.digest('SHA-256',bytes.slice().buffer as ArrayBuffer).then(hex);
+      current.throwIfAborted();
+      const options={credentials:'same-origin',cache:'no-store',signal:current} as const;
+      const read=async <T,>(path:string,init:RequestInit=options)=>{
+        const response=await this.request(path,init);
+        current.throwIfAborted();
+        return this.json<T>(response);
+      };
+      const csrf=await read<{token:string;headerName:string}>('/api/csrf');
+      current.throwIfAborted();
+      if(csrf.headerName!=='X-CSRF-TOKEN')throw new ApiFailure(503,'dependency_unavailable');
+      try {
+        return await read<RunView>(`/api/v1/cases/${encodeURIComponent(caseId)}/runs`,{
+          ...options,method:'POST',headers:{'Content-Type':'application/json','Command-Key':key,'X-CSRF-TOKEN':csrf.token},
+          body:JSON.stringify({...intent,reviewDigest}),
+        });
+      } catch(error) {
+        current.throwIfAborted();
+        if(error instanceof ApiFailure && error.status<500 && error.code!=='command_pending')throw error;
+        try {
+          const effect=await read<{state:string;effectKind:string;effectId?:string}>(
+            `/api/v1/commands/START_RUN/${encodeURIComponent(key)}`);
+          current.throwIfAborted();
+          if(effect.state==='COMMITTED'&&effect.effectKind==='RUN'&&effect.effectId) {
+            return await this.detail(caseId,effect.effectId,current);
+          }
+        } catch {
+          current.throwIfAborted();
+        }
+        throw new ApiFailure(503,'command_pending');
+      }
+    });
   }
   detail(caseId:string,runId:string,signal?:AbortSignal){
     return this.read<RunView>(this.runPath(caseId,runId), signal);
@@ -64,6 +106,10 @@ export class RunTransport{
       return this.json<T>(response);
     });
   }
-  list(caseId:string,pageSize=20,cursor?:string){const q=new URLSearchParams({pageSize:String(pageSize)});if(cursor)q.set('cursor',cursor);return this.json<RunPage>(this.request(`/api/v1/cases/${encodeURIComponent(caseId)}/runs?${q}`,{credentials:'same-origin',cache:'no-store'}));}
+  list(caseId:string,pageSize=20,cursor?:string,signal?:AbortSignal) {
+    const query=new URLSearchParams({pageSize:String(pageSize)});
+    if(cursor)query.set('cursor',cursor);
+    return this.read<RunPage>(`/api/v1/cases/${encodeURIComponent(caseId)}/runs?${query}`,signal);
+  }
   private async json<T>(value:Promise<Response>|Response){const response=await value;if(response.status===401){this.session.invalidate();throw new ApiFailure(401,'unauthenticated');}if(!response.ok){let code='internal_error';try{const body=await response.json() as {code?:string};if(body.code)code=body.code;}catch{/* safe fallback */}throw new ApiFailure(response.status,code);}return response.json() as Promise<T>;}
 }

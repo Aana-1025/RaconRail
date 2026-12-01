@@ -4,6 +4,7 @@ import { readFile, access } from 'node:fs/promises';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { verifyHistory } from './verify_history_browser.mjs';
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -97,6 +98,9 @@ try {
     name:'rr_dev_session', value:fixture.cookie, url:origin.origin+'/', path:'/', httpOnly:true, sameSite:'Lax',
   });
   if (!cookie.success) throw new Error('Browser fixture cookie was unavailable');
+  if (fixture.history) {
+    await verifyHistory(fixture.history,{open,check,click,evaluate,command});
+  } else {
   await open(fixture.path.replace(/\/findings$/, ''));
   await check('Chromium opens the published run from its durable URL', "document.querySelector('h1')?.textContent === 'PUBLISHED'");
   await click(`a[href="${fixture.path}"]`);
@@ -162,6 +166,7 @@ try {
   await delay(250);
   await check('Chromium denies the late successful response after sign-out',
     `document.body.innerText.includes('Sign in to continue') && !document.querySelector('${detail}') && !document.body.innerText.includes(${JSON.stringify(fixture.expectedAmount)})`);
+  }
 } catch {
   console.error('Browser assertion failed while '+stage);
   process.exitCode = 1;

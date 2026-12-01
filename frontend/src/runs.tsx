@@ -23,7 +23,8 @@ export function RunStatusPage({runs}:{runs:RunTransport}){
   if(query.isPending)return <main className={styles.page}><p>Opening run status…</p></main>;if(query.isError)return <main className={styles.page}><div role="alert" className={styles.stateBox}><h1>Run unavailable.</h1></div></main>;const run=query.data;
   return <main className={styles.page}>
     <nav className={styles.breadcrumb} aria-label="Breadcrumb">
-      <Link to={`/cases/${caseId}`}>Case</Link><span>/</span><span>Run status</span>
+      <Link to={`/cases/${caseId}`}>Case</Link><span>/</span>
+      <Link to={`/cases/${caseId}/history`}>History</Link><span>/</span><span>Run status</span>
     </nav>
     <header className={skin.status}>
       <div><p className={styles.eyebrow}>Authoritative run status</p>

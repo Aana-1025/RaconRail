@@ -7,6 +7,10 @@ import org.springframework.web.bind.annotation.GetMapping;
 @Controller
 public class PublicShellController {
     @GetMapping({"/", "/guide", "/example", "/sign-in", "/cases", "/cases/new", "/cases/{caseId}",
+            "/cases/{caseId}/history", "/cases/{caseId}/compare",
+            "/cases/{caseId}/intakes", "/cases/{caseId}/intakes/{intakeId}",
+            "/cases/{caseId}/inputs", "/cases/{caseId}/inputs/{inputId}",
+            "/cases/{caseId}/inputs/{inputId}/review",
             "/cases/{caseId}/runs/{runId}", "/cases/{caseId}/runs/{runId}/findings",
             "/cases/{caseId}/runs/{runId}/findings/{findingId}", "/account", "/closure-status"})
     public String shell() {

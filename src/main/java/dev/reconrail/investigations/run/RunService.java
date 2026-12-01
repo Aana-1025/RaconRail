@@ -1,6 +1,7 @@
 package dev.reconrail.investigations.run;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import dev.reconrail.access.AppPrincipal;
 import dev.reconrail.evidence.codec.*;
 import java.security.*;import java.sql.Timestamp;import java.time.*;import java.time.temporal.ChronoUnit;import java.util.*;
@@ -12,7 +13,20 @@ final class RunService {
     record InputCounts(String paymentIntents,String charges,String orders){}
     record CheckCounts(String eligible,String consistent,String discrepancy,String moreEvidenceNeeded,String unsupported,String ambiguous){}
     record Summary(InputCounts inputCounts,Map<String,CheckCounts> checks,String findingCount,List<String> qualifiers){}
-    record View(String id,String inputVersionId,String rulesVersion,String currencyVersion,String normalizerVersion,String configDigest,Instant referenceAt,String state,int attemptCount,Instant requestedAt,Instant deadlineAt,@JsonInclude(JsonInclude.Include.NON_NULL)Summary summary){}
+    record Versions(String rulesVersion, String currencyVersion, String normalizerVersion) {}
+    record View(String id,String inputVersionId,String rulesVersion,String currencyVersion,String normalizerVersion,
+                String configDigest,Instant referenceAt,String state,int attemptCount,Instant requestedAt,Instant deadlineAt,
+                @JsonInclude(JsonInclude.Include.NON_NULL) Summary summary,
+                @JsonInclude(JsonInclude.Include.NON_NULL) Map<String,Object> frozenConfig) {
+        @JsonProperty("versions")
+        public Versions versions() {
+            return new Versions(rulesVersion, currencyVersion, normalizerVersion);
+        }
+        View withSummary(Summary next) {
+            return new View(id,inputVersionId,rulesVersion,currencyVersion,normalizerVersion,configDigest,
+                    referenceAt,state,attemptCount,requestedAt,deadlineAt,next,frozenConfig);
+        }
+    }
     record Page(List<View> items,@JsonInclude(JsonInclude.Include.NON_NULL)String nextCursor){}
     record Created(View view,boolean replay){}
     private record InputRow(UUID id,long caseGeneration,String normalizer,String providerDigest,String applicationDigest,Map<String,Object> context,long validationMs,Map<String,Object> namespaces){}
@@ -49,13 +63,26 @@ final class RunService {
     private static Map<String,Object> namespaces(String account,String sandbox,String system,String environment){Map<String,Object> provider=new LinkedHashMap<>();provider.put("provider","stripe");provider.put("accountId",account);provider.put("sandboxId",sandbox);provider.put("livemode",false);Map<String,Object> app=new LinkedHashMap<>();app.put("systemId",system);app.put("environmentId",environment);Map<String,Object> out=new LinkedHashMap<>();out.put("provider",provider);out.put("application",app);return out;}
     private byte[] fingerprint(AppPrincipal p,UUID caseId,RunJson.Start r){Map<String,Object> command=new LinkedHashMap<>();command.put("accountId",p.accountId().toString());command.put("accountGeneration",Long.toString(p.generation()));command.put("apiVersion","v1");command.put("action","START_RUN");command.put("caseId",caseId.toString());command.put("inputVersionId",r.inputVersionId().toString());command.put("inputDigests",r.inputDigests());command.put("reviewDigest",r.reviewDigest());command.put("rulesVersion",r.rulesVersion());command.put("currencyVersion",r.currencyVersion());command.put("normalizerVersion",r.normalizerVersion());command.put("config",r.config());if(r.referenceSupplied())command.put("referenceAt",r.referenceAt().toString());return sha(CanonicalCodec.encode("rr.command.v1","Command:START_RUN",command));}
     private void guard(AppPrincipal p,UUID caseId,boolean active){String state=active?"c.state='ACTIVE'":"c.state IN ('ACTIVE','ARCHIVED')";if(jdbc.queryForObject("SELECT count(*) FROM rr.case_record c JOIN rr.workspace w ON w.workspace_id=c.workspace_id JOIN rr.account a ON a.account_id=w.account_id WHERE c.workspace_id=? AND c.case_id=? AND "+state+" AND a.account_id=? AND a.generation=? AND a.state='ACTIVE'",Integer.class,p.workspaceId(),caseId,p.accountId(),p.generation())!=1)throw RunProblem.notFound();}
-    private View read(AppPrincipal p,UUID caseId,UUID runId){var values=jdbc.query(viewSql(" AND r.run_id=?"),(rs,n)->view(rs),p.workspaceId(),caseId,runId);if(values.size()!=1)throw RunProblem.notFound();return enrich(p.workspaceId(),caseId,values.getFirst());}
-    private static String viewSql(String suffix){return "SELECT r.run_id,r.input_id,r.rule_version,r.currency_version,r.normalizer_version,encode(r.config_digest,'hex'),r.reference_at,r.operational_phase,r.requested_at,r.deadline_at,(SELECT count(*) FROM rr.run_attempt a WHERE a.workspace_id=r.workspace_id AND a.case_id=r.case_id AND a.run_id=r.run_id) attempt_count FROM rr.analysis_run r WHERE r.workspace_id=? AND r.case_id=?"+suffix;}
-    private static View view(java.sql.ResultSet rs)throws java.sql.SQLException{return new View(rs.getObject(1,UUID.class).toString(),rs.getObject(2,UUID.class).toString(),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),rs.getTimestamp(7).toInstant(),rs.getString(8),rs.getInt(11),rs.getTimestamp(9).toInstant(),rs.getTimestamp(10).toInstant(),null);}
+    private View read(AppPrincipal p, UUID caseId, UUID runId) {
+        var values = jdbc.query(viewSql(" AND r.run_id=?", "r.config::text"), (rs, n) -> view(rs),
+                p.workspaceId(), caseId, runId);
+        if (values.size()!=1) throw RunProblem.notFound();
+        return enrich(p.workspaceId(),caseId,values.getFirst());
+    }
+    private static String viewSql(String suffix){return viewSql(suffix,"NULL::text");}
+    private static String viewSql(String suffix, String configColumn){return "SELECT r.run_id,r.input_id,r.rule_version,r.currency_version,r.normalizer_version,encode(r.config_digest,'hex'),r.reference_at,r.operational_phase,r.requested_at,r.deadline_at,(SELECT count(*) FROM rr.run_attempt a WHERE a.workspace_id=r.workspace_id AND a.case_id=r.case_id AND a.run_id=r.run_id) attempt_count,"+configColumn+" FROM rr.analysis_run r WHERE r.workspace_id=? AND r.case_id=?"+suffix;}
+    private static View view(java.sql.ResultSet rs)throws java.sql.SQLException{
+        String config = rs.getString(12);
+        Map<String,Object> frozen = config == null ? null :
+                StrictJson.object(StrictJson.parse(config.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        return new View(rs.getObject(1,UUID.class).toString(),rs.getObject(2,UUID.class).toString(),rs.getString(3),
+                rs.getString(4),rs.getString(5),rs.getString(6),rs.getTimestamp(7).toInstant(),rs.getString(8),
+                rs.getInt(11),rs.getTimestamp(9).toInstant(),rs.getTimestamp(10).toInstant(),null,frozen);
+    }
     private View enrich(UUID workspace,UUID caseId,View view){if(!"PUBLISHED".equals(view.state()))return view;UUID run=UUID.fromString(view.id());var artifacts=jdbc.queryForList("SELECT a.role,a.raw_bytes,v.context::text FROM rr.analysis_run r JOIN rr.input_version v ON v.workspace_id=r.workspace_id AND v.case_id=r.case_id AND v.input_version_id=r.input_id JOIN rr.artifact a ON a.workspace_id=v.workspace_id AND a.case_id=v.case_id AND a.input_version_id=v.input_version_id WHERE r.workspace_id=? AND r.case_id=? AND r.run_id=? ORDER BY a.role",workspace,caseId,run);long paymentIntents=0,charges=0,orders=0;Set<String> qualifiers=new TreeSet<>(List.of("DECLARED_NONATOMIC_CAPTURE","EXPORTER_AUTHENTICITY_UNVERIFIED"));for(Map<String,Object> row:artifacts){Map<String,Object> envelope=StrictJson.object(StrictJson.parse((byte[])row.get("raw_bytes")));for(Object item:list(envelope.get("records"))){String kind=(String)StrictJson.object(item).get("kind");if("payment_intent".equals(kind))paymentIntents++;else if("charge".equals(kind))charges++;else if("order".equals(kind))orders++;}Map<String,Object> context=StrictJson.object(StrictJson.parse(((String)row.get("context")).getBytes(java.nio.charset.StandardCharsets.UTF_8)));if(!"complete".equals(context.get("providerCoverage"))||!"complete".equals(context.get("applicationCoverage")))qualifiers.add("LIMITED_EXPORT_COVERAGE");}
         Map<String,long[]> raw=new HashMap<>();for(Map<String,Object> row:jdbc.queryForList("SELECT f.rule_id,f.classification,count(*) n FROM rr.finding f JOIN rr.publication p ON p.workspace_id=f.workspace_id AND p.case_id=f.case_id AND p.run_id=f.run_id AND p.attempt_no=f.attempt_no WHERE f.workspace_id=? AND f.case_id=? AND f.run_id=? GROUP BY f.rule_id,f.classification",workspace,caseId,run)){long[] counts=raw.computeIfAbsent((String)row.get("rule_id"),ignored->new long[6]);String classification=(String)row.get("classification");long n=number(row,"n");int index=switch(classification){case "CONSISTENT"->1;case "DISCREPANCY"->2;case "MORE_EVIDENCE_NEEDED"->3;case "UNSUPPORTED"->4;case "AMBIGUOUS"->5;default->throw new IllegalStateException("UNKNOWN_CLASSIFICATION");};counts[index]+=n;if(index==1||index==2)counts[0]+=n;}
         for(String json:jdbc.queryForList("SELECT f.safe_values::text FROM rr.finding f JOIN rr.publication p ON p.workspace_id=f.workspace_id AND p.case_id=f.case_id AND p.run_id=f.run_id AND p.attempt_no=f.attempt_no WHERE f.workspace_id=? AND f.case_id=? AND f.run_id=?",String.class,workspace,caseId,run))for(Object q:list(StrictJson.object(StrictJson.parse(json.getBytes(java.nio.charset.StandardCharsets.UTF_8))).get("qualifiers")))qualifiers.add((String)q);
-        Map<String,CheckCounts> checks=new LinkedHashMap<>();List<String> ids=List.of("DOM-F-001","DOM-F-002","DOM-F-003");List<String> names=List.of("state","currency","amount");for(int i=0;i<ids.size();i++){long[] c=raw.getOrDefault(ids.get(i),new long[6]);checks.put(names.get(i),new CheckCounts(Long.toString(c[0]),Long.toString(c[1]),Long.toString(c[2]),Long.toString(c[3]),Long.toString(c[4]),Long.toString(c[5])));}String findingCount=Long.toString(jdbc.queryForObject("SELECT m.finding_count FROM rr.output_manifest m JOIN rr.publication p ON p.workspace_id=m.workspace_id AND p.case_id=m.case_id AND p.run_id=m.run_id AND p.attempt_no=m.attempt_no WHERE m.workspace_id=? AND m.case_id=? AND m.run_id=? AND m.sealed",Long.class,workspace,caseId,run));Summary summary=new Summary(new InputCounts(Long.toString(paymentIntents),Long.toString(charges),Long.toString(orders)),Map.copyOf(checks),findingCount,List.copyOf(qualifiers));return new View(view.id(),view.inputVersionId(),view.rulesVersion(),view.currencyVersion(),view.normalizerVersion(),view.configDigest(),view.referenceAt(),view.state(),view.attemptCount(),view.requestedAt(),view.deadlineAt(),summary);}
+        Map<String,CheckCounts> checks=new LinkedHashMap<>();List<String> ids=List.of("DOM-F-001","DOM-F-002","DOM-F-003");List<String> names=List.of("state","currency","amount");for(int i=0;i<ids.size();i++){long[] c=raw.getOrDefault(ids.get(i),new long[6]);checks.put(names.get(i),new CheckCounts(Long.toString(c[0]),Long.toString(c[1]),Long.toString(c[2]),Long.toString(c[3]),Long.toString(c[4]),Long.toString(c[5])));}String findingCount=Long.toString(jdbc.queryForObject("SELECT m.finding_count FROM rr.output_manifest m JOIN rr.publication p ON p.workspace_id=m.workspace_id AND p.case_id=m.case_id AND p.run_id=m.run_id AND p.attempt_no=m.attempt_no WHERE m.workspace_id=? AND m.case_id=? AND m.run_id=? AND m.sealed",Long.class,workspace,caseId,run));Summary summary=new Summary(new InputCounts(Long.toString(paymentIntents),Long.toString(charges),Long.toString(orders)),Map.copyOf(checks),findingCount,List.copyOf(qualifiers));return view.withSummary(summary);}
     private Map<String,Object> one(String sql,Object...args){var rows=jdbc.queryForList(sql,args);if(rows.size()!=1)throw RunProblem.unavailable();return rows.getFirst();}
     private static long number(Map<String,Object> row,String key){return ((Number)row.get(key)).longValue();}
     private static List<?> list(Object value){if(value instanceof List<?> list)return list;throw new IllegalStateException("INVALID_PUBLISHED_JSON");}

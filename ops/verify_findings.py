@@ -111,23 +111,28 @@ def verify_findings(root, env, temp, evidence, origin, case_id, run_id, input_id
         payload={'origin':origin,'path':ui_path,'amountId':amount['id'],'stateId':temporal['id'],
                  'expectedAmount':EXPECTED_AMOUNT,'inputId':input_id,'unsupported':unsupported,'uncertain':uncertain,
                  'cookie':cookie.value,'profile':str(temp/'rr13-browser-profile')}
-        try:
-            result=subprocess.run([env['RR_NODE'],str(root/'ops/verify_findings_browser.mjs')],
-                                  input=json.dumps(payload),text=True,capture_output=True,timeout=90)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            (evidence/'findings-browser.json').write_text(json.dumps(
-                {'status':'FAIL','error':type(error).__name__,'winerror':getattr(error,'winerror',None)}))
-            raise RuntimeError('Chromium verifier could not complete its process') from None
-        if result.returncode:
-            failure=next((line for line in result.stderr.splitlines() if line.startswith('Browser assertion failed while ')),
-                         'Browser process returned a nonzero exit')
-            completed=json.loads(result.stdout) if result.stdout.strip() else []
-            (evidence/'findings-browser.json').write_text(json.dumps({'status':'FAIL','reason':failure,'checks':completed}))
-            raise RuntimeError(failure)
-        checks=json.loads(result.stdout)
-        (evidence/'findings-browser.json').write_text(json.dumps({'status':'PASS','checks':checks}))
-        for name in checks:
-            check(name,True)
+        verify_chromium(root,env,evidence,'findings-browser.json',payload,check)
+
+
+def verify_chromium(root, env, evidence, filename, payload, check):
+    report=evidence/filename
+    try:
+        result=subprocess.run([env['RR_NODE'],str(root/'ops/verify_findings_browser.mjs')],
+                              input=json.dumps(payload),text=True,capture_output=True,timeout=90)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        report.write_text(json.dumps(
+            {'status':'FAIL','error':type(error).__name__,'winerror':getattr(error,'winerror',None)}))
+        raise RuntimeError('Chromium verifier could not complete its process') from None
+    if result.returncode:
+        failure=next((line for line in result.stderr.splitlines() if line.startswith('Browser assertion failed while ')),
+                     'Browser process returned a nonzero exit')
+        completed=json.loads(result.stdout) if result.stdout.strip() else []
+        report.write_text(json.dumps({'status':'FAIL','reason':failure,'checks':completed}))
+        raise RuntimeError(failure)
+    checks=json.loads(result.stdout)
+    report.write_text(json.dumps({'status':'PASS','checks':checks}))
+    for name in checks:
+        check(name,True)
 
 
 if __name__=='__main__':

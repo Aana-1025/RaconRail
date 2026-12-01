@@ -219,6 +219,12 @@ def verify(root,env,evidence):
                             if findings_flow:
                                 stage='findings-flow'
                                 verify_findings(root,env,temp,evidence,origin,case_id,run_id,input_id,browser,other,check,run_status.json(),review,run_body,run_headers,run_canonical,login,BrowserSession)
+                            if os.environ.get('RR_HISTORY_FLOW')=='1':
+                                stage='history-flow'
+                                from verify_history import verify_history
+                                verify_history(root,env,temp,evidence,origin,case_id,run_id,descriptor,browser,other,
+                                               check,run_status.json(),run_headers,run_canonical,upload,provider,
+                                               application,login,BrowserSession)
                     malformed=application[:-2]+b'x}';invalid=upload('rr09_http_invalid_001',a=malformed)
                     check('late-invalid complete pair receives a trackable receipt',invalid.status_code==202);invalid_id=invalid.json()['id']
                     for _ in range(100):
