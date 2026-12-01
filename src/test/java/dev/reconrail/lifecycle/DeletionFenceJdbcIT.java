@@ -2,10 +2,12 @@ package dev.reconrail.lifecycle;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.github.kagkarlsson.scheduler.Scheduler;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Map;
@@ -24,6 +26,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @EnabledIfEnvironmentVariable(named = "RR_REPLAY_TESTS", matches = "1")
 class DeletionFenceJdbcIT {
@@ -157,6 +160,134 @@ class DeletionFenceJdbcIT {
             assertEquals(1, journal.readLocalBarrier().sequence());
             assertFenced(intent, 1);
         }
+    }
+
+    @Test void caseCleanupBatchesChildrenAndKeepsQuotaUntilPayloadIsGone() throws Exception {
+        var fixture = seed();
+        var intent = fixture.caseIntent();
+        var intake = UUID.randomUUID();
+        var input = UUID.randomUUID();
+        var workspace = fixture.workspace();
+        var target = fixture.target();
+        var first = Timestamp.from(REQUESTED);
+        new TransactionTemplate(new DataSourceTransactionManager(owner.getDataSource())).executeWithoutResult(status -> {
+            owner.update("""
+                INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,
+                    temporary_handle,received_bytes,slot_held)
+                VALUES(?,?,?,'ACCEPTED',?,?,?,2,false)
+                """, workspace, target, intake, first, first, UUID.randomUUID());
+            owner.update("""
+                INSERT INTO rr.input_version(workspace_id,case_id,input_version_id,ordinal,intake_id,
+                    normalizer_version,provider_account,provider_sandbox,app_system,app_environment,
+                    context,context_digest,validation_system_ms)
+                VALUES(?,?,?,1,?,'test','acct','box','orders','sandbox','{}',?,0)
+                """, workspace, target, input, intake, new byte[32]);
+            owner.update("""
+                INSERT INTO rr.artifact(workspace_id,case_id,input_version_id,role,raw_bytes,sha256,logical_records)
+                VALUES(?,?,?,'provider',?,?,65),(?,?,?,'application',?,?,0)
+                """, workspace, target, input, new byte[]{1}, new byte[32],
+                workspace, target, input, new byte[]{2}, new byte[32]);
+            owner.update("""
+                INSERT INTO rr.provider_payment(workspace_id,case_id,input_version_id,payment_id,source_ordinal,presence)
+                SELECT ?,?,?,'pi_'||id,id,'{}' FROM generate_series(1,65) id
+                """, workspace, target, input);
+            owner.update("""
+                INSERT INTO rr.quota_allocation(workspace_id,case_id,allocation_id,resource_kind,resource_id,
+                    codec_version,state,reserved_bytes,charged_bytes)
+                VALUES(?,?,?,'INPUT_VERSION',?,'AccountingCodecV1','CHARGED',0,110),
+                    (?,?,?,'CASE',?,'AccountingCodecV1','CHARGED',0,90)
+                """, workspace, target, UUID.randomUUID(), input, workspace, target, UUID.randomUUID(), target);
+            owner.update("UPDATE rr.workspace SET used_bytes=300 WHERE workspace_id=?", workspace);
+            owner.update("""
+                INSERT INTO rr.command_effect(account_id,account_generation,action,client_key,fingerprint_version,
+                    fingerprint,effect_id,effect_kind,outcome_code)
+                VALUES(?,7,'UPLOAD_INTAKE','case_upload_command','FingerprintV1',?,?,'INTAKE','ACCEPTED')
+                """, fixture.account(), new byte[32], intake);
+        });
+        try (var journal = journal()) {
+            var work = new CleanupSchedule.Work(1, intent.commandId(), 3);
+            var cleanup = cleanup();
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+            assertEquals(DenialCoordinator.Status.FENCED, new DeletionFence(maintenance, CLOCK, gate, journal)
+                .deleteCase(intent, 1).status());
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(new CleanupSchedule.Work(1, intent.commandId(), 4)));
+            owner.update("UPDATE rr.intake SET slot_held=true WHERE intake_id=?", intake);
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+            assertEquals(65, owner.queryForObject("SELECT count(*) FROM rr.provider_payment WHERE input_version_id=?", Integer.class, input));
+            // Simulate the already verified release of the staged bytes in this fixture.
+            owner.update("UPDATE rr.intake SET slot_held=false WHERE intake_id=?", intake);
+            assertEquals(DeletionCleanup.Progress.ADVANCED, cleanup.step(work));
+            assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr.provider_payment WHERE input_version_id=?", Integer.class, input));
+            assertEquals(300L, usedBytes(fixture));
+            assertEquals(2, owner.queryForObject("SELECT count(*) FROM rr.artifact WHERE input_version_id=?", Integer.class, input));
+            for (int batch = 0; batch < 9 && !"ACTIVE_DATA_REMOVED".equals(phase(intent)); batch++) cleanup.step(work);
+            assertEquals("ACTIVE_DATA_REMOVED", phase(intent));
+            assertEquals(DeletionCleanup.Progress.COMPLETE, cleanup.step(work));
+            assertEquals(100L, usedBytes(fixture));
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr.case_record WHERE case_id=?", Integer.class, target));
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr.command_effect WHERE effect_id=?", Integer.class, intake));
+            assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr.case_record WHERE case_id=?", Integer.class, fixture.sibling()));
+        }
+    }
+
+    @Test void configuredSchedulerConsumesTheDurableCleanupTask() throws Exception {
+        var fixture = seed();
+        var intent = fixture.caseIntent();
+        try (var journal = journal()) {
+            var fence = new DeletionFence(maintenance, Clock.systemUTC(), gate, journal);
+            assertEquals(DenialCoordinator.Status.FENCED, fence.deleteCase(intent, 1).status());
+            var task = new CleanupTaskConfiguration().deletionCleanupTask(new JdbcTemplate(maintenance.getDataSource()), maintenance, gate);
+            var scheduler = Scheduler.create(maintenance.getDataSource(), task).threads(1)
+                .tableName("rr_internal.scheduled_tasks").serializer(new CleanupSchedule.Codec())
+                .pollingInterval(Duration.ofMillis(100)).build();
+            scheduler.start();
+            try {
+                long limit = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+                while (cleanupCount(intent) != 0 && System.nanoTime() < limit) Thread.sleep(50);
+                assertEquals(0, cleanupCount(intent));
+                assertEquals("ACTIVE_DATA_REMOVED", phase(intent));
+            } finally {
+                scheduler.stop();
+            }
+        }
+    }
+
+    @Test void accountFenceClearsOnlyItsOwnSessionsAndRetainsPendingOperation() throws Exception {
+        var fixture = seed();
+        var other = seed();
+        var intent = fixture.accountIntent();
+        try (var journal = journal()) {
+            var ownSession = seedSession(fixture.account() + ":7");
+            var otherSession = seedSession(other.account() + ":7");
+            var fence = new DeletionFence(maintenance, CLOCK, gate, journal);
+            assertEquals(DenialCoordinator.Status.FENCED, fence.closeAccount(intent).status());
+            var work = new CleanupSchedule.Work(1, intent.commandId(), 7);
+            var cleanup = cleanup();
+            assertEquals(DeletionCleanup.Progress.ADVANCED, cleanup.step(work));
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr_internal.spring_session WHERE primary_id=?", Integer.class, ownSession));
+            assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr_internal.spring_session_attributes WHERE session_primary_id=?", Integer.class, ownSession));
+            assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr_internal.spring_session WHERE primary_id=?", Integer.class, otherSession));
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+            assertEquals("CLEANING", phase(intent));
+        }
+    }
+
+    private String seedSession(String principal) {
+        String id = UUID.randomUUID().toString();
+        owner.update("""
+            INSERT INTO rr_internal.spring_session(primary_id,session_id,creation_time,last_access_time,max_inactive_interval,expiry_time,principal_name)
+            VALUES(?,?,0,0,1800,1800000,?)
+            """, id, UUID.randomUUID().toString(), principal);
+        owner.update("INSERT INTO rr_internal.spring_session_attributes VALUES(?,'synthetic',?)", id, new byte[]{1});
+        return id;
+    }
+
+    private DeletionCleanup cleanup() {
+        return new DeletionCleanup(new JdbcTemplate(maintenance.getDataSource()), maintenance, gate);
+    }
+
+    private long usedBytes(Fixture fixture) {
+        return owner.queryForObject("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?", Long.class, fixture.workspace());
     }
 
     private void assertFenced(JournalIntent intent, long sequence) {

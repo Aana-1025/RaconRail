@@ -47,6 +47,19 @@ public final class IoGate {
     }
 
     public <T> T callShared(AuthorityScope scope, Duration wait, CheckedSupplier<T> action) throws Exception {
+        return readStripe(scope, wait, () -> {
+            requireActive(accounts.get(accountKey(scope)));
+            if (scope.kind() == AuthorityScope.Kind.CASE) requireActive(resources.get(scope));
+            return action.get();
+        });
+    }
+
+    /** Maintenance callers must validate the exact committed fence inside the guarded transaction. */
+    <T> T cleanup(AuthorityScope scope, CheckedSupplier<T> action) throws Exception {
+        return readStripe(scope, ORDINARY_WAIT, action);
+    }
+
+    private <T> T readStripe(AuthorityScope scope, Duration wait, CheckedSupplier<T> action) throws Exception {
         requirePositive(wait);
         var stripe = stripe(scope.accountId());
         var read = stripe.readLock();
@@ -54,8 +67,6 @@ public final class IoGate {
             throw new AdmissionTimeoutException();
         }
         try {
-            requireActive(accounts.get(accountKey(scope)));
-            if (scope.kind() == AuthorityScope.Kind.CASE) requireActive(resources.get(scope));
             return action.get();
         } finally {
             read.unlock();

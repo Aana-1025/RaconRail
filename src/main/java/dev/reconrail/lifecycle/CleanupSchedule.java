@@ -12,16 +12,16 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Producer for CLEANUP v1. The task name carries the kind. All scope comes from the operation row. */
-final class CleanupSchedule {
+public final class CleanupSchedule {
     static final TaskDescriptor<Work> TASK = TaskDescriptor.of("rr-cleanup-deletion-v1", Work.class);
-    record Work(int version, UUID operationId, long expectedGeneration) {
-        Work {
+    public record Work(int version, UUID operationId, long expectedGeneration) {
+        public Work {
             Objects.requireNonNull(operationId, "operationId");
             if (version != 1 || expectedGeneration < 1) throw new IllegalArgumentException("INVALID_CLEANUP_WORK");
         }
     }
 
-    static final class Codec implements Serializer {
+    public static final class Codec implements Serializer {
         private static final int SIZE = 1 + 3 * Long.BYTES;
 
         @Override public byte[] serialize(Object value) {
