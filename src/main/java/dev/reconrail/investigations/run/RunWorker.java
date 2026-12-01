@@ -12,23 +12,34 @@ import java.sql.Timestamp;import java.time.*;import java.util.*;import org.sprin
     private final IoGate lifecycle;
     private final JdbcAuthorityProbe authority;
     RunWorker(@Qualifier("workerJdbc")JdbcTemplate jdbc,@Qualifier("workerTransactions")PlatformTransactionManager manager,Clock clock,RunRuntime runtime,RunAttemptExecutor executor,IoGate lifecycle){this.jdbc=jdbc;this.clock=clock;this.runtime=runtime;this.executor=executor;this.lifecycle=lifecycle;this.authority=new JdbcAuthorityProbe(jdbc,manager);this.tx=new TransactionTemplate(manager);this.tx.setTimeout(5);}
-    public void execute(RunWork work){
-        Optional<PhysicalRunGate.Lease> lease=gate.tryEnter(work.caseId());if(lease.isEmpty())throw new RunBusy();
-        try(PhysicalRunGate.Lease ignored=lease.get()){
-            final AuthorityScope scope;
-            try{scope=authority.scheduledCase(work.workspaceId(),work.caseId(),work.accountGeneration(),work.caseGeneration());}
-            catch(JdbcAuthorityProbe.NotCurrent stale){return;}
-            catch(IOException failure){throw new IllegalStateException("RUN_AUTHORITY_UNAVAILABLE",failure);}
-            Claim claim=lifecycle.transaction(scope,()->tx.execute(s->claim(work,scope)));if(claim==null)return;
-            try{executor.execute(claim);}
-            catch(RunAttemptExecutor.StaleAttempt|IoGate.AuthorityDeniedException stale){throw stale;}
-            catch(RuntimeException failure){
-                lifecycle.transaction(scope,()->{
-                    if(executor.cleanup(claim))finish(claim,"FAILED","ANALYSIS_EXECUTION_FAILED");
+    public void execute(RunWork work) {
+        final AuthorityScope scope;
+        try {
+            scope = authority.scheduledCase(work.workspaceId(), work.caseId(), work.accountGeneration(), work.caseGeneration());
+        } catch (JdbcAuthorityProbe.NotCurrent stale) {
+            return;
+        } catch (IOException failure) {
+            throw new IllegalStateException("RUN_AUTHORITY_UNAVAILABLE", failure);
+        }
+        try (var hold = lifecycle.holdWork(scope, authority);
+             var lease = gate.tryEnter(work.caseId()).orElseThrow(RunBusy::new)) {
+            Claim claim = lifecycle.transaction(scope, () -> tx.execute(status -> claim(work, scope)));
+            if (claim == null) return;
+            try {
+                executor.execute(claim);
+            } catch (RunAttemptExecutor.StaleAttempt | IoGate.AuthorityDeniedException stale) {
+                throw stale;
+            } catch (RuntimeException failure) {
+                lifecycle.transaction(scope, () -> {
+                    if (executor.cleanup(claim)) finish(claim, "FAILED", "ANALYSIS_EXECUTION_FAILED");
                     return null;
                 });
                 throw failure;
             }
+        } catch (JdbcAuthorityProbe.NotCurrent stale) {
+            return;
+        } catch (IOException failure) {
+            throw new IllegalStateException("RUN_AUTHORITY_UNAVAILABLE", failure);
         }
     }
     int activePhysical(){return gate.active();}

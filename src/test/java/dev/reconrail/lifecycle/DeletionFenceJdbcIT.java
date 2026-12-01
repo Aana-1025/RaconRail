@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.github.kagkarlsson.scheduler.Scheduler;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.time.Clock;
@@ -236,7 +237,7 @@ class DeletionFenceJdbcIT {
         try (var journal = journal()) {
             var fence = new DeletionFence(maintenance, Clock.systemUTC(), gate, journal);
             assertEquals(DenialCoordinator.Status.FENCED, fence.deleteCase(intent, 1).status());
-            var task = new CleanupTaskConfiguration().deletionCleanupTask(new JdbcTemplate(maintenance.getDataSource()), maintenance, gate);
+            var task = CleanupTaskConfiguration.task(cleanup());
             var scheduler = Scheduler.create(maintenance.getDataSource(), task).threads(1)
                 .tableName("rr_internal.scheduled_tasks").serializer(new CleanupSchedule.Codec())
                 .pollingInterval(Duration.ofMillis(100)).build();
@@ -272,6 +273,135 @@ class DeletionFenceJdbcIT {
         }
     }
 
+    @Test void runningSlotNeedsLiveIncarnationAndActualHolderExit() throws Exception {
+        var fixture = seed();
+        var intent = fixture.caseIntent();
+        var runtime = UUID.randomUUID();
+        var workspace = fixture.workspace();
+        var target = fixture.target();
+        var run = UUID.randomUUID();
+        var token = UUID.randomUUID();
+        var input = UUID.randomUUID();
+        var intake = UUID.randomUUID();
+        var allocation = UUID.randomUUID();
+        new TransactionTemplate(new DataSourceTransactionManager(owner.getDataSource())).executeWithoutResult(status -> {
+            owner.update("INSERT INTO rr.runtime_incarnation(runtime_id,state) VALUES(?,'EXITED')", runtime);
+            owner.update("""
+                INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,
+                    temporary_handle,received_bytes,slot_held)
+                VALUES(?,?,?,'ACCEPTED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,2,false)
+                """, workspace, target, intake, UUID.randomUUID());
+            owner.update("""
+                INSERT INTO rr.input_version(workspace_id,case_id,input_version_id,ordinal,intake_id,normalizer_version,
+                    provider_account,provider_sandbox,app_system,app_environment,context,context_digest,validation_system_ms)
+                VALUES(?,?,?,1,?,'test','acct','box','orders','sandbox','{}',?,0)
+                """, workspace, target, input, intake, new byte[32]);
+            for (String role : new String[]{"provider", "application"}) {
+                owner.update("""
+                    INSERT INTO rr.artifact(workspace_id,case_id,input_version_id,role,raw_bytes,sha256,logical_records)
+                    VALUES(?,?,?,?,?,?,0)
+                    """, workspace, target, input, role, new byte[]{1}, new byte[32]);
+            }
+            owner.update("""
+                INSERT INTO rr.quota_allocation(workspace_id,case_id,allocation_id,resource_kind,resource_id,
+                    codec_version,state,reserved_bytes,charged_bytes)
+                VALUES(?,?,?,'ANALYSIS_RESULT',?,'AccountingCodecV1','RESERVED',64,0)
+                """, workspace, target, allocation, run);
+            owner.update("""
+                INSERT INTO rr.analysis_run(workspace_id,case_id,run_id,input_id,rule_version,currency_version,
+                    normalizer_version,config,config_digest,reference_at,requested_at,deadline_at,operational_phase,
+                    result_reservation_id,validation_system_ms)
+                VALUES(?,?,?,?,'test','test','test','{}',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'RUNNING',?,0)
+                """, workspace, target, run, input, new byte[32], allocation);
+            owner.update("""
+                INSERT INTO rr.run_attempt(workspace_id,case_id,run_id,attempt_no,attempt_token,runtime_id,state,started_at,output_bytes)
+                VALUES(?,?,?,1,?,?,'RUNNING',CURRENT_TIMESTAMP,0)
+                """, workspace, target, run, token, runtime);
+            owner.update("""
+                INSERT INTO rr.case_execution_slot(workspace_id,case_id,owner_run_id,owner_attempt_no,runtime_id,token,held_since)
+                VALUES(?,?,?,1,?,?,CURRENT_TIMESTAMP)
+                """, workspace, target, run, runtime, token);
+            owner.update("UPDATE rr.workspace SET nonterminal_runs=1,reserved_bytes=64 WHERE workspace_id=?", workspace);
+            owner.update("UPDATE rr.service_admission SET nonterminal_runs=nonterminal_runs+1 WHERE singleton=1");
+        });
+        var jdbc = new JdbcTemplate(maintenance.getDataSource());
+        var work = new CleanupSchedule.Work(1, intent.commandId(), 3);
+        var cleanup = new DeletionCleanup(jdbc, maintenance, gate, () -> runtime, ignored -> false);
+        try (var journal = journal(); var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var worker = executor.submit(() -> {
+                try (var hold = gate.holdWork(intent.scope(), new JdbcAuthorityProbe(jdbc, maintenance))) {
+                    entered.countDown();
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                }
+                return null;
+            });
+            try {
+                assertTrue(entered.await(4, TimeUnit.SECONDS));
+                assertEquals(DenialCoordinator.Status.FENCED, new DeletionFence(maintenance, CLOCK, gate, journal)
+                    .deleteCase(intent, 1).status());
+                assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+                assertEquals(run, owner.queryForObject("SELECT owner_run_id FROM rr.case_execution_slot WHERE case_id=?", UUID.class, target));
+            } finally {
+                release.countDown();
+            }
+            worker.get(4, TimeUnit.SECONDS);
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup().step(work));
+            assertEquals(DeletionCleanup.Progress.ADVANCED, cleanup.step(work));
+            assertEquals("SUPPRESSED", owner.queryForObject("SELECT operational_phase FROM rr.analysis_run WHERE run_id=?", String.class, run));
+            assertNull(owner.queryForObject("SELECT owner_run_id FROM rr.case_execution_slot WHERE case_id=?", UUID.class, target));
+            assertEquals(0L, owner.queryForObject("SELECT nonterminal_runs FROM rr.workspace WHERE workspace_id=?", Long.class, workspace));
+            assertEquals(64L, owner.queryForObject("SELECT reserved_bytes FROM rr.workspace WHERE workspace_id=?", Long.class, workspace));
+            for (int step = 0; step < 10 && !"ACTIVE_DATA_REMOVED".equals(phase(intent)); step++) cleanup.step(work);
+            assertEquals("ACTIVE_DATA_REMOVED", phase(intent));
+            assertEquals(0L, owner.queryForObject("SELECT reserved_bytes FROM rr.workspace WHERE workspace_id=?", Long.class, workspace));
+        }
+    }
+
+    @Test void stagedCleanupReleasesThePersistedChargeOnlyAfterConfirmedRemoval() throws Exception {
+        var fixture = seed();
+        var intent = fixture.caseIntent();
+        var intake = UUID.randomUUID();
+        var handle = UUID.randomUUID();
+        var file = Files.writeString(directory.resolve(handle.toString()), "synthetic");
+        var before = owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class);
+        owner.update("""
+            INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,temporary_handle,
+                received_bytes,slot_held,receipt_account_generation,receipt_case_generation,staging_incarnation,staged_charge_bytes)
+            VALUES(?,?,?,'LOST',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,1,true,7,3,?,4096)
+            """, fixture.workspace(), fixture.target(), intake, handle, UUID.randomUUID());
+        owner.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs+1,staged_bytes=staged_bytes+4096 WHERE singleton=1");
+        var firstRemoval = new AtomicBoolean(true);
+        var cleanup = new DeletionCleanup(new JdbcTemplate(maintenance.getDataSource()), maintenance, gate, () -> null, id -> {
+            assertEquals(handle, id);
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            try {
+                Files.deleteIfExists(file);
+                return !firstRemoval.getAndSet(false);
+            } catch (IOException failure) {
+                throw new AssertionError(failure);
+            }
+        });
+        try (var journal = journal()) {
+            assertEquals(DenialCoordinator.Status.FENCED, new DeletionFence(maintenance, CLOCK, gate, journal)
+                .deleteCase(intent, 1).status());
+            var work = new CleanupSchedule.Work(1, intent.commandId(), 3);
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+            assertTrue(Files.exists(file));
+            owner.update("UPDATE rr.intake SET staging_incarnation=? WHERE intake_id=?", gate.workIncarnation(), intake);
+            assertEquals(DeletionCleanup.Progress.WAITING, cleanup.step(work));
+            assertTrue(Files.notExists(file));
+            assertEquals(before + 4096, owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class));
+            assertEquals(DeletionCleanup.Progress.ADVANCED, cleanup.step(work));
+            assertFalse(owner.queryForObject("SELECT slot_held FROM rr.intake WHERE intake_id=?", Boolean.class, intake));
+            assertEquals(before, owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class));
+            for (int step = 0; step < 5 && !"ACTIVE_DATA_REMOVED".equals(phase(intent)); step++) cleanup.step(work);
+            assertEquals("ACTIVE_DATA_REMOVED", phase(intent));
+            assertEquals(before, owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class));
+        }
+    }
+
     private String seedSession(String principal) {
         String id = UUID.randomUUID().toString();
         owner.update("""
@@ -283,7 +413,7 @@ class DeletionFenceJdbcIT {
     }
 
     private DeletionCleanup cleanup() {
-        return new DeletionCleanup(new JdbcTemplate(maintenance.getDataSource()), maintenance, gate);
+        return new DeletionCleanup(new JdbcTemplate(maintenance.getDataSource()), maintenance, gate, () -> null, ignored -> false);
     }
 
     private long usedBytes(Fixture fixture) {

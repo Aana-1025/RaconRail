@@ -1,5 +1,6 @@
 package dev.reconrail.lifecycle;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,6 +34,8 @@ public final class IoGate {
     private final ConcurrentHashMap<AccountKey, AtomicReference<State>> accounts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<AuthorityScope, AtomicReference<State>> resources = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<AccountKey, Aggregate> aggregates = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<AuthorityScope, Integer> work = new ConcurrentHashMap<>();
+    private final UUID workIncarnation = UUID.randomUUID();
 
     public IoGate() {
         for (int i = 0; i < stripes.length; i++) stripes[i] = new ReentrantReadWriteLock(true);
@@ -57,6 +60,45 @@ public final class IoGate {
     /** Maintenance callers must validate the exact committed fence inside the guarded transaction. */
     <T> T cleanup(AuthorityScope scope, CheckedSupplier<T> action) throws Exception {
         return readStripe(scope, ORDINARY_WAIT, action);
+    }
+
+    /** Track use across the entire callback without holding the short I/O lock while it runs. */
+    public WorkHold holdWork(AuthorityScope scope, AuthorityProbe authority) throws IOException {
+        if (scope.kind() != AuthorityScope.Kind.CASE) throw new IllegalArgumentException("CASE_SCOPE_REQUIRED");
+        try {
+            return callShared(scope, ORDINARY_WAIT, () -> {
+                authority.requireCurrent(scope);
+                work.merge(scope, 1, Math::addExact);
+                return new WorkHold(scope);
+            });
+        } catch (IOException | RuntimeException failure) {
+            throw failure;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AdmissionTimeoutException();
+        } catch (Exception failure) {
+            throw new IOException("WORK_AUTHORITY_UNAVAILABLE", failure);
+        }
+    }
+
+    public UUID workIncarnation() { return workIncarnation; }
+
+    // Only an exact durable denial makes a zero count safe to use for reclamation.
+    boolean hasWork(AuthorityScope scope) { return work.containsKey(scope); }
+
+    public final class WorkHold implements AutoCloseable {
+        private final AuthorityScope scope;
+        private final Thread owner = Thread.currentThread();
+        private boolean closed;
+
+        private WorkHold(AuthorityScope scope) { this.scope = scope; }
+
+        @Override public void close() {
+            if (Thread.currentThread() != owner) throw new IllegalStateException("WORK_RELEASE_REQUIRES_OWNER");
+            if (closed) return;
+            work.compute(scope, (key, count) -> count == 1 ? null : count - 1);
+            closed = true;
+        }
     }
 
     private <T> T readStripe(AuthorityScope scope, Duration wait, CheckedSupplier<T> action) throws Exception {

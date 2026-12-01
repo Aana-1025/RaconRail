@@ -2,9 +2,11 @@ package dev.reconrail.lifecycle;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** A single bounded cleanup transaction. Operation state is the durable progress marker. */
 final class DeletionCleanup {
@@ -14,6 +16,10 @@ final class DeletionCleanup {
     private final TransactionTemplate transaction;
     private final FencedOutputCleanup output;
     private final IoGate gate;
+    private final FencedWork fencedWork;
+    private final StagingDeletion staging;
+
+    private record Reconciliation(boolean advanced, FencedWork.Staged staged) { }
 
     private record Operation(AuthorityScope scope, String phase) {
         boolean complete() {
@@ -24,30 +30,42 @@ final class DeletionCleanup {
         }
     }
 
-    DeletionCleanup(JdbcTemplate jdbc, DataSourceTransactionManager manager, IoGate gate) {
+    DeletionCleanup(JdbcTemplate jdbc, DataSourceTransactionManager manager, IoGate gate,
+            Supplier<UUID> runtime, StagingDeletion staging) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setTimeout(5);
         this.output = new FencedOutputCleanup(jdbc, manager);
         this.gate = gate;
+        this.fencedWork = new FencedWork(jdbc, runtime, gate);
+        this.staging = staging;
     }
 
     Progress step(CleanupSchedule.Work work) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("CLEANUP_REQUIRES_TOP_LEVEL_TRANSACTIONS");
+        }
         var initial = transaction.execute(status -> {
             DeletionRecords.limits(jdbc);
             return operation(work, false);
         });
         if (initial == null) return Progress.WAITING;
         try {
-            return gate.cleanup(initial.scope(), () -> transaction.execute(status -> {
-                DeletionRecords.limits(jdbc);
-                var current = operation(work, true);
-                if (current == null || !current.scope().equals(initial.scope())) return Progress.WAITING;
-                if (current.complete()) return Progress.COMPLETE;
-                return current.scope().kind() == AuthorityScope.Kind.CASE
-                    ? caseStep(work.operationId(), current.scope())
-                    : sessionStep(work.operationId(), current.scope());
-            }));
+            return gate.cleanup(initial.scope(), () -> {
+                var progress = transaction.execute(status -> {
+                    DeletionRecords.limits(jdbc);
+                    var current = operation(work, true);
+                    if (current == null || !current.scope().equals(initial.scope())) return Progress.WAITING;
+                    if (current.complete()) return Progress.COMPLETE;
+                    return current.scope().kind() == AuthorityScope.Kind.CASE
+                        ? caseStep(work.operationId(), current.scope())
+                        : sessionStep(work.operationId(), current.scope());
+                });
+                if (progress == Progress.WAITING && initial.scope().kind() == AuthorityScope.Kind.CASE) {
+                    return reconcile(work, initial.scope());
+                }
+                return progress;
+            });
         } catch (IoGate.AdmissionTimeoutException busy) {
             return Progress.WAITING;
         } catch (InterruptedException interrupted) {
@@ -58,6 +76,30 @@ final class DeletionCleanup {
         } catch (Exception impossible) {
             throw new IllegalStateException("CLEANUP_ACTION_FAILED", impossible);
         }
+    }
+
+    private Progress reconcile(CleanupSchedule.Work work, AuthorityScope scope) {
+        var result = transaction.execute(status -> {
+            if (!lockReconciliation(work, scope)) return new Reconciliation(false, null);
+            if (fencedWork.suppressRun(scope)) return new Reconciliation(true, null);
+            return new Reconciliation(false, fencedWork.staged(scope));
+        });
+        if (result.advanced()) return Progress.ADVANCED;
+        var staged = result.staged();
+        if (staged == null || !staging.remove(staged.handle())) return Progress.WAITING;
+
+        // Filesystem removal completed with no database locks held. Revalidate the exact row
+        // before releasing bytes so an interrupted or replayed cleanup can safely try again.
+        return transaction.execute(status -> lockReconciliation(work, scope) && fencedWork.releaseStaged(scope, staged)
+            ? Progress.ADVANCED : Progress.WAITING);
+    }
+
+    private boolean lockReconciliation(CleanupSchedule.Work work, AuthorityScope scope) {
+        DeletionRecords.limits(jdbc);
+        var current = operation(work, true);
+        return current != null && !current.complete() && current.scope().equals(scope)
+            && exists("SELECT singleton FROM rr.service_admission WHERE singleton=1 FOR UPDATE")
+            && lockCase(scope) && !gate.hasWork(scope);
     }
 
     private Operation operation(CleanupSchedule.Work work, boolean lock) {
@@ -93,17 +135,9 @@ final class DeletionCleanup {
     }
 
     private Progress caseStep(UUID operation, AuthorityScope scope) {
-        var account = scope.accountId();
         var workspace = scope.workspaceId();
         var caseId = scope.resourceId();
-        // A parent closure supersedes case cleanup authority. Keep the case task pending.
-        if (!exists("SELECT account_id FROM rr.account WHERE account_id=? AND state='ACTIVE' AND generation=? FOR UPDATE",
-            account, scope.accountGeneration())) return Progress.WAITING;
-        require(exists("SELECT workspace_id FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE", workspace, account));
-        require(exists("""
-            SELECT case_id FROM rr.case_record WHERE workspace_id=? AND case_id=?
-                AND state='DELETING' AND generation-1=? FOR UPDATE
-            """, workspace, caseId, scope.resourceGeneration()));
+        if (!lockCase(scope) || gate.hasWork(scope)) return Progress.WAITING;
         if (!Boolean.TRUE.equals(jdbc.queryForObject("SELECT rr.sealed_cleanup_allowed(?,?,?)",
             Boolean.class, workspace, caseId, operation))) return Progress.WAITING;
         markCleaning(operation);
@@ -150,6 +184,19 @@ final class DeletionCleanup {
             WHERE operation_id=? AND phase='CLEANING'
             """, operation) == 1);
         return Progress.COMPLETE;
+    }
+
+    private boolean lockCase(AuthorityScope scope) {
+        // A parent closure supersedes case cleanup authority.
+        if (!exists("SELECT account_id FROM rr.account WHERE account_id=? AND state='ACTIVE' AND generation=? FOR UPDATE",
+            scope.accountId(), scope.accountGeneration())) return false;
+        require(exists("SELECT workspace_id FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE",
+            scope.workspaceId(), scope.accountId()));
+        require(exists("""
+            SELECT case_id FROM rr.case_record WHERE workspace_id=? AND case_id=?
+                AND state='DELETING' AND generation-1=? FOR UPDATE
+            """, scope.workspaceId(), scope.resourceId(), scope.resourceGeneration()));
+        return true;
     }
 
     private Progress runStep(UUID operation, AuthorityScope scope, UUID run) {

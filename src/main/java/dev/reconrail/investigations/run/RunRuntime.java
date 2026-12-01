@@ -3,10 +3,10 @@ package dev.reconrail.investigations.run;
 import dev.reconrail.lifecycle.StartupRecovery;
 import java.sql.Timestamp;import java.time.*;import java.util.UUID;import org.springframework.beans.factory.DisposableBean;import org.springframework.beans.factory.InitializingBean;import org.springframework.beans.factory.annotation.Qualifier;import org.springframework.context.annotation.Profile;import org.springframework.jdbc.core.JdbcTemplate;import org.springframework.stereotype.Component;import org.springframework.transaction.PlatformTransactionManager;import org.springframework.transaction.support.TransactionTemplate;
 
-@Component @Profile("auth") final class RunRuntime implements InitializingBean,DisposableBean {
+@Component @Profile("auth") public final class RunRuntime implements InitializingBean,DisposableBean {
     private final UUID id=UUID.randomUUID();private final JdbcTemplate jdbc;private final TransactionTemplate tx;private final Clock clock;private final StartupRecovery recovery;private volatile boolean ready;
     RunRuntime(@Qualifier("maintenanceJdbc")JdbcTemplate jdbc,@Qualifier("maintenanceTransactions")PlatformTransactionManager manager,Clock clock,StartupRecovery recovery){this.jdbc=jdbc;this.clock=clock;this.recovery=recovery;this.tx=new TransactionTemplate(manager);this.tx.setTimeout(5);}
-    UUID id(){if(!ready)throw new IllegalStateException("RUNTIME_NOT_READY");return id;}
+    public UUID id(){if(!ready)throw new IllegalStateException("RUNTIME_NOT_READY");return id;}
     @Override public void afterPropertiesSet(){
         recovery.requirePlan();
         UUID predecessor=tx.execute(status->{

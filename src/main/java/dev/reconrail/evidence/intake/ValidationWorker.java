@@ -34,6 +34,16 @@ final class ValidationWorker {
         try{scope=authority.scheduledCase(work.workspaceId(),work.caseId(),work.accountGeneration(),work.caseGeneration());}
         catch(JdbcAuthorityProbe.NotCurrent stale){return;}
         catch(IOException failure){throw new IllegalStateException("VALIDATION_AUTHORITY_UNAVAILABLE",failure);}
+        try (var hold = gate.holdWork(scope, authority)) {
+            executeHeld(work, scope);
+        } catch (JdbcAuthorityProbe.NotCurrent stale) {
+            return;
+        } catch (IOException failure) {
+            throw new IllegalStateException("VALIDATION_AUTHORITY_UNAVAILABLE", failure);
+        }
+    }
+
+    private void executeHeld(IntakeWork work, AuthorityScope scope) {
         Receipt receipt=gate.transaction(scope,()->transaction.execute(s->claim(work)));if(receipt==null)return;
         if("VALIDATED".equals(receipt.state())){cleanupAccepted(scope,work,receipt);return;}
         if("REJECTED".equals(receipt.state())||"LOST".equals(receipt.state())){cleanupTerminal(work,receipt);return;}
@@ -81,7 +91,7 @@ final class ValidationWorker {
     private void cleanupAccepted(AuthorityScope authorityScope,IntakeWork work,Receipt receipt){
         if(!staging.delete(receipt.handle()))throw new IllegalStateException("STAGING_CLEANUP_FAILED");
         gate.transaction(authorityScope,()->transaction.execute(s->{
-            limits();scope(work.workspaceId());
+            limits();lockAdmission();scope(work.workspaceId());
             var current=jdbc.queryForList("""
                 SELECT a.account_id
                 FROM rr.account a JOIN rr.workspace w USING(account_id) JOIN rr.case_record c USING(workspace_id)
@@ -93,8 +103,47 @@ final class ValidationWorker {
             release(work,"VALIDATED","ACCEPTED");return null;
         }));
     }
-    private void cleanupTerminal(IntakeWork work,Receipt receipt){if(!staging.delete(receipt.handle()))throw new IllegalStateException("STAGING_CLEANUP_FAILED");transaction.executeWithoutResult(s->{limits();scope(work.workspaceId());release(work,null,null);});}
-    private void release(IntakeWork work,String required,String next){var rows=jdbc.queryForList("SELECT state,received_bytes,slot_held FROM rr.intake WHERE workspace_id=? AND case_id=? AND intake_id=? FOR UPDATE",work.workspaceId(),work.caseId(),work.intakeId());if(rows.size()!=1||!Boolean.TRUE.equals(rows.getFirst().get("slot_held")))return;String state=(String)rows.getFirst().get("state");if(required!=null&&!required.equals(state))return;long bytes=((Number)rows.getFirst().get("received_bytes")).longValue();String target=next==null?state:next;jdbc.update("UPDATE rr.intake SET state=?,slot_held=false,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=?",target,Timestamp.from(now()),work.workspaceId(),work.caseId(),work.intakeId());if(jdbc.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs-1,staged_bytes=staged_bytes-?,updated_at=?,row_version=row_version+1 WHERE singleton=1 AND staged_pairs>0 AND staged_bytes>=?",bytes,Timestamp.from(now()),bytes)!=1)throw new IllegalStateException("ADMISSION_RECONCILIATION_FAILED");}
+    private void cleanupTerminal(IntakeWork work, Receipt receipt) {
+        if (!staging.delete(receipt.handle())) throw new IllegalStateException("STAGING_CLEANUP_FAILED");
+        transaction.executeWithoutResult(status -> {
+            limits();
+            lockAdmission();
+            scope(work.workspaceId());
+            release(work, null, null);
+        });
+    }
+
+    private void release(IntakeWork work, String required, String next) {
+        var rows = jdbc.queryForList("""
+            SELECT state,staged_charge_bytes,received_bytes,slot_held FROM rr.intake
+            WHERE workspace_id=? AND case_id=? AND intake_id=? FOR UPDATE
+            """, work.workspaceId(), work.caseId(), work.intakeId());
+        if (rows.isEmpty() || !Boolean.TRUE.equals(rows.getFirst().get("slot_held"))) return;
+        var row = rows.getFirst();
+        String state = (String) row.get("state");
+        if (required != null && !required.equals(state)) return;
+        Number persisted = (Number) row.get("staged_charge_bytes");
+        // Legacy validation tasks were admitted only after the receipt transaction charged received_bytes.
+        long bytes = persisted == null ? ((Number) row.get("received_bytes")).longValue() : persisted.longValue();
+        String target = next == null ? state : next;
+        jdbc.update("""
+            UPDATE rr.intake SET state=?,slot_held=false,
+                staged_charge_bytes=CASE WHEN staging_incarnation IS NULL THEN NULL ELSE 0 END,
+                updated_at=?,row_version=row_version+1
+            WHERE workspace_id=? AND case_id=? AND intake_id=?
+            """, target, Timestamp.from(now()), work.workspaceId(), work.caseId(), work.intakeId());
+        if (jdbc.update("""
+            UPDATE rr.service_admission SET staged_pairs=staged_pairs-1,staged_bytes=staged_bytes-?,
+                updated_at=?,row_version=row_version+1
+            WHERE singleton=1 AND staged_pairs>0 AND staged_bytes>=?
+            """, bytes, Timestamp.from(now()), bytes) != 1) {
+            throw new IllegalStateException("ADMISSION_RECONCILIATION_FAILED");
+        }
+    }
+
+    private void lockAdmission() {
+        jdbc.queryForObject("SELECT singleton FROM rr.service_admission WHERE singleton=1 FOR UPDATE", Integer.class);
+    }
 
     private void insertArtifact(IntakeWork w,UUID input,String role,byte[] raw,String digest,int records){jdbc.update("INSERT INTO rr.artifact(workspace_id,case_id,input_version_id,role,raw_bytes,sha256,logical_records) VALUES(?,?,?,?,?,?,?)",w.workspaceId(),w.caseId(),input,role,raw,HexFormat.of().parseHex(digest),records);}
     private void insertPayment(Map<String,Object> r){jdbc.update("INSERT INTO rr.provider_payment(workspace_id,case_id,input_version_id,payment_id,source_ordinal,status,capture_method,amount,amount_received,amount_capturable,currency,latest_charge_id,observed_start,observed_end,clock_error_us,presence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb)",uuid(r,"workspace_id"),uuid(r,"case_id"),uuid(r,"input_version_id"),r.get("payment_id"),number(r,"source_ordinal"),r.get("status"),r.get("capture_method"),decimal(r,"amount"),decimal(r,"amount_received"),decimal(r,"amount_capturable"),r.get("currency"),r.get("latest_charge_id"),timestamp(r,"observed_start"),timestamp(r,"observed_end"),nullableLong(r,"clock_error_us"),AccountingCodec.json(r.get("presence")));}

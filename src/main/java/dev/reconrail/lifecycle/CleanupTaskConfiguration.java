@@ -5,6 +5,7 @@ import com.github.kagkarlsson.scheduler.task.CompletionHandler.OnCompleteResched
 import com.github.kagkarlsson.scheduler.task.Task;
 import com.github.kagkarlsson.scheduler.task.helper.Tasks;
 import com.github.kagkarlsson.scheduler.task.schedule.FixedDelay;
+import dev.reconrail.investigations.run.RunRuntime;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -17,8 +18,12 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 class CleanupTaskConfiguration {
     @Bean
     Task<CleanupSchedule.Work> deletionCleanupTask(@Qualifier("maintenanceJdbc") JdbcTemplate maintenance,
-            @Qualifier("maintenanceTransactions") DataSourceTransactionManager manager, IoGate gate) {
-        var cleanup = new DeletionCleanup(maintenance, manager, gate);
+            @Qualifier("maintenanceTransactions") DataSourceTransactionManager manager, IoGate gate,
+            RunRuntime runtime, StagingDeletion staging) {
+        return task(new DeletionCleanup(maintenance, manager, gate, runtime::id, staging));
+    }
+
+    static Task<CleanupSchedule.Work> task(DeletionCleanup cleanup) {
         var waiting = FixedDelay.ofSeconds(15);
         return Tasks.custom(CleanupSchedule.TASK).onFailureReschedule(waiting).onDeadExecutionRevive()
             .execute((task, context) -> {

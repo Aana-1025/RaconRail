@@ -66,7 +66,13 @@ final class StagingStore {
         catch(IOException error){throw new IllegalStateException("STAGING_UNAVAILABLE",error);}
     }
     boolean delete(UUID handle){
-        Path directory=path(handle);try{for(String role:List.of("provider","application"))Files.deleteIfExists(directory.resolve(role+".json"));Files.deleteIfExists(directory);return !Files.exists(directory,LinkOption.NOFOLLOW_LINKS);}
+        Path directory=path(handle);try{
+            if(!Files.readAttributes(directory,java.nio.file.attribute.BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS).isDirectory())return false;
+            for(String role:List.of("provider","application"))Files.deleteIfExists(directory.resolve(role+".json"));
+            Files.deleteIfExists(directory);
+            return true;
+        }
+        catch(NoSuchFileException absent){return Files.notExists(directory,LinkOption.NOFOLLOW_LINKS);}
         catch(IOException error){return false;}
     }
     private Path path(UUID handle){Path value=root.resolve(handle.toString()).normalize();if(!value.getParent().equals(root))throw new IllegalStateException("INVALID_STAGING_HANDLE");return value;}

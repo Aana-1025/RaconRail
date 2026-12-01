@@ -43,6 +43,17 @@ final class IntakeService {
         try{scope=authority.ownedCase(principal.accountId(),principal.generation(),principal.workspaceId(),caseId);}
         catch(JdbcAuthorityProbe.NotCurrent stale){throw IntakeProblem.notFound();}
         catch(IOException failure){throw IntakeProblem.unavailable(failure);}
+        try (var hold = gate.holdWork(scope, authority)) {
+            return receiveHeld(principal, caseId, key, providerDigest, applicationDigest, contentType, body, scope);
+        } catch (JdbcAuthorityProbe.NotCurrent stale) {
+            throw IntakeProblem.notFound();
+        } catch (IOException | IoGate.AuthorityDeniedException | IoGate.AdmissionTimeoutException failure) {
+            throw IntakeProblem.unavailable(failure);
+        }
+    }
+
+    private Receipt receiveHeld(AppPrincipal principal, UUID caseId, String key, String providerDigest,
+            String applicationDigest, String contentType, InputStream body, AuthorityScope scope) {
         byte[] fingerprint=fingerprint(principal,caseId,providerDigest,applicationDigest);
         Reservation reservation;
         try{reservation=gate.transaction(scope,()->transaction.execute(s->reserve(principal,caseId,key,fingerprint,providerDigest,applicationDigest)));}
@@ -53,12 +64,15 @@ final class IntakeService {
             if(reservation.caseGeneration()!=scope.resourceGeneration())throw IntakeProblem.notFound();
             pair=staging.receive(scope,reservation.handle(),body,contentType).pair();
         }
-        catch(RuntimeException failure){fail(principal,reservation.intakeId(),reservation.handle(),"RECEIPT_FAILED",0,RESERVED_PAIR_BYTES);throw failure;}
+        catch(RuntimeException failure){fail(principal,reservation.intakeId(),reservation.handle(),"RECEIPT_FAILED",0);throw failure;}
         if(!MessageDigest.isEqual(pair.provider().sha256().getBytes(StandardCharsets.US_ASCII),providerDigest.getBytes(StandardCharsets.US_ASCII))||!MessageDigest.isEqual(pair.application().sha256().getBytes(StandardCharsets.US_ASCII),applicationDigest.getBytes(StandardCharsets.US_ASCII))){
-            fail(principal,reservation.intakeId(),reservation.handle(),"DIGEST_MISMATCH",pair.bytes(),RESERVED_PAIR_BYTES);return new Receipt(detail(principal,caseId,reservation.intakeId()),false);
+            fail(principal,reservation.intakeId(),reservation.handle(),"DIGEST_MISMATCH",pair.bytes());return new Receipt(detail(principal,caseId,reservation.intakeId()),false);
         }
         try{return new Receipt(gate.transaction(scope,()->transaction.execute(s->pending(principal,caseId,reservation,pair.bytes()))),false);}
-        catch(RuntimeException failure){fail(principal,reservation.intakeId(),reservation.handle(),"DISPATCH_FAILED",pair.bytes(),RESERVED_PAIR_BYTES);throw IntakeProblem.unavailable(failure);}
+        catch(RuntimeException failure){
+            // A lost commit acknowledgement may mean validation now owns the staging files.
+            throw IntakeProblem.unavailable(failure);
+        }
     }
 
     View detail(AppPrincipal principal,UUID caseId,UUID intakeId){return transaction.execute(s->{limits();setWorkspace(principal.workspaceId());active(principal,false);return read(principal,caseId,intakeId);});}
@@ -70,20 +84,52 @@ final class IntakeService {
         var admission=jdbc.queryForMap("SELECT staged_pairs,staged_bytes FROM rr.service_admission WHERE singleton=1 FOR UPDATE");long pairs=((Number)admission.get("staged_pairs")).longValue(),bytes=((Number)admission.get("staged_bytes")).longValue();if(pairs>=2||bytes>40L*1024*1024-RESERVED_PAIR_BYTES)throw IntakeProblem.busy();
         active(principal,true);setWorkspace(principal.workspaceId());jdbc.queryForMap("SELECT workspace_id FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE",principal.workspaceId(),principal.accountId());
         var cases=jdbc.queryForList("SELECT generation FROM rr.case_record WHERE workspace_id=? AND case_id=? AND state='ACTIVE' FOR UPDATE",principal.workspaceId(),caseId);if(cases.size()!=1)throw IntakeProblem.notFound();long caseGeneration=((Number)cases.getFirst().get("generation")).longValue();
-        jdbc.update("INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,temporary_handle,received_bytes,slot_held,receipt_account_generation,receipt_case_generation,provider_sha256,application_sha256) VALUES(?,?,?,'RECEIVING',?,?,?,?,true,?,?,?,?)",principal.workspaceId(),caseId,intakeId,Timestamp.from(now),Timestamp.from(now.plus(Duration.ofHours(24))),handle,0,principal.generation(),caseGeneration,HexFormat.of().parseHex(providerDigest),HexFormat.of().parseHex(applicationDigest));
+        jdbc.update("INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,temporary_handle,received_bytes,slot_held,receipt_account_generation,receipt_case_generation,provider_sha256,application_sha256,staging_incarnation,staged_charge_bytes) VALUES(?,?,?,'RECEIVING',?,?,?,?,true,?,?,?,?,?,?)",principal.workspaceId(),caseId,intakeId,Timestamp.from(now),Timestamp.from(now.plus(Duration.ofHours(24))),handle,0,principal.generation(),caseGeneration,HexFormat.of().parseHex(providerDigest),HexFormat.of().parseHex(applicationDigest),gate.workIncarnation(),RESERVED_PAIR_BYTES);
         if(jdbc.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs+1,staged_bytes=staged_bytes+?,updated_at=?,row_version=row_version+1 WHERE singleton=1",RESERVED_PAIR_BYTES,Timestamp.from(now))!=1)throw IntakeProblem.unavailable();
         return new Reservation(intakeId,handle,caseGeneration,null);
     }
 
     private View pending(AppPrincipal principal,UUID caseId,Reservation reservation,long received){
-        limits();active(principal,true);setWorkspace(principal.workspaceId());
-        if(jdbc.update("UPDATE rr.intake SET state='VALIDATION_PENDING',received_bytes=?,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=? AND state='RECEIVING' AND temporary_handle=?",received,Timestamp.from(now()),principal.workspaceId(),caseId,reservation.intakeId(),reservation.handle())!=1)throw IntakeProblem.unavailable();
+        limits();lockAdmission();active(principal,true);setWorkspace(principal.workspaceId());
+        if(jdbc.update("UPDATE rr.intake SET state='VALIDATION_PENDING',received_bytes=?,staged_charge_bytes=?,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=? AND state='RECEIVING' AND temporary_handle=?",received,received,Timestamp.from(now()),principal.workspaceId(),caseId,reservation.intakeId(),reservation.handle())!=1)throw IntakeProblem.unavailable();
         long slack=RESERVED_PAIR_BYTES-received;if(jdbc.update("UPDATE rr.service_admission SET staged_bytes=staged_bytes-?,updated_at=?,row_version=row_version+1 WHERE singleton=1 AND staged_bytes>=?",slack,Timestamp.from(now()),slack)!=1)throw IntakeProblem.unavailable();
         scheduler.schedule(new IntakeWork(1,principal.workspaceId(),caseId,reservation.intakeId(),principal.generation(),reservation.caseGeneration()),now());return read(principal,caseId,reservation.intakeId());
     }
 
-    private void fail(AppPrincipal principal,UUID intakeId,UUID handle,String code,long received,long reserved){
-        boolean removed=staging.delete(handle);try{transaction.executeWithoutResult(s->{limits();setWorkspace(principal.workspaceId());var rows=jdbc.queryForList("SELECT case_id,slot_held,received_bytes,state FROM rr.intake WHERE workspace_id=? AND intake_id=? FOR UPDATE",principal.workspaceId(),intakeId);if(rows.size()!=1)return;var row=rows.getFirst();if(!Boolean.TRUE.equals(row.get("slot_held")))return;long held=((Number)row.get("received_bytes")).longValue();long charge=held==0?reserved:held;jdbc.update("UPDATE rr.intake SET state=?,received_bytes=?,slot_held=?,last_error_code=?,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND intake_id=?",code.equals("DIGEST_MISMATCH")?"REJECTED":"LOST",Math.min(received,MultipartReceiptParser.PAIR_LIMIT),!removed,code,Timestamp.from(now()),principal.workspaceId(),intakeId);if(removed)jdbc.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs-1,staged_bytes=staged_bytes-?,updated_at=?,row_version=row_version+1 WHERE singleton=1 AND staged_pairs>0 AND staged_bytes>=?",charge,Timestamp.from(now()),charge);});}catch(RuntimeException ignored){/* conservative slot remains held */}
+    private void fail(AppPrincipal principal, UUID intakeId, UUID handle, String code, long received) {
+        boolean removed = staging.delete(handle);
+        try {
+            transaction.executeWithoutResult(status -> {
+                limits();
+                lockAdmission();
+                setWorkspace(principal.workspaceId());
+                var rows = jdbc.queryForList("""
+                    SELECT staged_charge_bytes FROM rr.intake
+                    WHERE workspace_id=? AND intake_id=? AND temporary_handle=? AND slot_held
+                    FOR UPDATE
+                    """, principal.workspaceId(), intakeId, handle);
+                if (rows.isEmpty()) return;
+                long charge = ((Number) rows.getFirst().get("staged_charge_bytes")).longValue();
+                jdbc.update("""
+                    UPDATE rr.intake SET state=?,received_bytes=?,slot_held=?,last_error_code=?,
+                        staged_charge_bytes=?,updated_at=?,row_version=row_version+1
+                    WHERE workspace_id=? AND intake_id=?
+                    """, code.equals("DIGEST_MISMATCH") ? "REJECTED" : "LOST",
+                    Math.min(received, MultipartReceiptParser.PAIR_LIMIT), !removed, code, removed ? 0L : charge,
+                    Timestamp.from(now()), principal.workspaceId(), intakeId);
+                if (removed && jdbc.update("""
+                    UPDATE rr.service_admission SET staged_pairs=staged_pairs-1,staged_bytes=staged_bytes-?,
+                        updated_at=?,row_version=row_version+1
+                    WHERE singleton=1 AND staged_pairs>0 AND staged_bytes>=?
+                    """, charge, Timestamp.from(now()), charge) != 1) throw IntakeProblem.unavailable();
+            });
+        } catch (RuntimeException failure) {
+            // A failed metadata transaction leaves the durable reservation available for retry.
+        }
+    }
+
+    private void lockAdmission() {
+        jdbc.queryForObject("SELECT singleton FROM rr.service_admission WHERE singleton=1 FOR UPDATE", Integer.class);
     }
 
     private View read(AppPrincipal principal,UUID caseId,UUID intakeId){
