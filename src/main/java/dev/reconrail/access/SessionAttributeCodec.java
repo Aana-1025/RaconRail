@@ -16,6 +16,7 @@ public final class SessionAttributeCodec {
     public static final String CSRF="org.springframework.security.web.csrf.HttpSessionCsrfTokenRepository.CSRF_TOKEN";
     public static final String PENDING="rr.pending";
     public static final String INDEX=org.springframework.session.FindByIndexNameSessionRepository.PRINCIPAL_NAME_INDEX_NAME;
+    private static final Set<String> OIDC_PARAMETERS = Set.of("nonce", "code_challenge", "code_challenge_method", "max_age", "prompt");
     private final SessionEnvelope envelope;
     public SessionAttributeCodec(SessionEnvelope envelope){this.envelope=envelope;}
     public byte[] encode(String id,String name,Object value){
@@ -33,7 +34,7 @@ public final class SessionAttributeCodec {
             else if(name.equals(PENDING)&&value instanceof PendingLogins pending){
                 List<Map<String,Object>> requests=new ArrayList<>();for(var entry:pending.requests()){
                     var request=entry.request();if(!request.getScopes().equals(Set.of("openid")))throw SessionEnvelope.invalid();
-                    var attributes=strings(request.getAttributes(),BoundedAuthorizationRequests.ALLOWED_ATTRIBUTES);var parameters=strings(request.getAdditionalParameters(),Set.of("nonce","code_challenge","code_challenge_method","max_age"));
+                    var attributes=strings(request.getAttributes(),BoundedAuthorizationRequests.ALLOWED_ATTRIBUTES);var parameters=strings(request.getAdditionalParameters(),OIDC_PARAMETERS);
                     requests.add(Map.of("created",entry.createdAt().toString(),"authorizationUri",request.getAuthorizationUri(),"client",request.getClientId(),"redirect",request.getRedirectUri(),"state",request.getState(),"uri",request.getAuthorizationRequestUri(),"attributes",attributes,"parameters",parameters));
                 }model=Map.of("requests",requests);
             }else throw SessionEnvelope.invalid();
@@ -59,7 +60,7 @@ public final class SessionAttributeCodec {
                 case PENDING -> {
                     exact(model,"requests");var entries=new ArrayList<PendingLogins.Entry>();for(Object item:(List<?>)model.get("requests")){
                         var request=StrictJson.object(item);exact(request,"created","authorizationUri","client","redirect","state","uri","attributes","parameters");
-                        var attributes=strings(StrictJson.object(request.get("attributes")),BoundedAuthorizationRequests.ALLOWED_ATTRIBUTES);var parameters=strings(StrictJson.object(request.get("parameters")),Set.of("nonce","code_challenge","code_challenge_method","max_age"));
+                        var attributes=strings(StrictJson.object(request.get("attributes")),BoundedAuthorizationRequests.ALLOWED_ATTRIBUTES);var parameters=strings(StrictJson.object(request.get("parameters")),OIDC_PARAMETERS);
                         var auth=OAuth2AuthorizationRequest.authorizationCode().authorizationUri(string(request,"authorizationUri")).clientId(string(request,"client")).redirectUri(string(request,"redirect")).scopes(Set.of("openid")).state(string(request,"state")).authorizationRequestUri(string(request,"uri")).attributes(a->a.putAll(attributes)).additionalParameters(a->a.putAll(parameters)).build();
                         entries.add(new PendingLogins.Entry(auth,Instant.parse(string(request,"created"))));
                     }yield new PendingLogins(entries);

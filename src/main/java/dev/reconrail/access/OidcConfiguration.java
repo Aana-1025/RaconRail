@@ -41,7 +41,14 @@ class OidcConfiguration {
         return client->{synchronized(cache){return cache.computeIfAbsent(client.getRegistrationId(),id->{var decoder=NimbusJwtDecoder.withJwkSetUri(client.getProviderDetails().getJwkSetUri()).jwsAlgorithm(SignatureAlgorithm.RS256).restOperations(rest).build();decoder.setClaimSetConverter(OidcIdTokenDecoderFactory.createDefaultClaimTypeConverter());decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(new JwtTimestampValidator(Duration.ofSeconds(60)),new OidcIdTokenValidator(client)));return decoder;});}};
     }
     @Bean DefaultOAuth2AuthorizationRequestResolver authorizationResolver(ClientRegistrationRepository clients) {
-        var resolver=new DefaultOAuth2AuthorizationRequestResolver(clients,"/oauth2/authorization");resolver.setAuthorizationRequestCustomizer(builder->{OAuth2AuthorizationRequestCustomizers.withPkce().accept(builder);builder.additionalParameters(p->p.put("max_age","0"));});
+        var resolver = new DefaultOAuth2AuthorizationRequestResolver(clients, "/oauth2/authorization");
+        resolver.setAuthorizationRequestCustomizer(builder -> {
+            OAuth2AuthorizationRequestCustomizers.withPkce().accept(builder);
+            builder.additionalParameters(parameters -> {
+                parameters.put("max_age", "0");
+                parameters.put("prompt", "login");
+            });
+        });
         return resolver;
     }
     @Bean BoundedAuthorizationRequests authorizationRequests(Clock clock) { return new BoundedAuthorizationRequests(clock); }

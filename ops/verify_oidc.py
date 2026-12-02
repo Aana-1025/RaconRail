@@ -164,8 +164,9 @@ def verify(root,env,evidence):
                 challenge=closing.post(origin+'/api/v1/account/closure-reauthentication',json={'confirm':True},
                                        headers=closure_headers,allow_redirects=False,timeout=5)
                 location=challenge.headers.get('Location','')
+                parameters=dict(parse_qsl(urlsplit(location).query))
                 check('dedicated closure login requests fresh OIDC authentication', challenge.status_code==303
-                      and dict(parse_qsl(urlsplit(location).query)).get('max_age')=='0')
+                      and parameters.get('max_age')=='0' and parameters.get('prompt')=='login')
                 continued=closing.get(origin+'/auth/closure-continue',allow_redirects=False,timeout=5)
                 check('closure continuation uses the same pending OIDC request', continued.status_code==303
                       and continued.headers.get('Location')==location)
