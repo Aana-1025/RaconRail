@@ -43,6 +43,8 @@ New replayable records authenticate the approved canonical journal body, includi
 
 Protected startup reserves a single runtime and verifies the independent head before replay. Each PostgreSQL transaction applies the authenticated next intent, stages conservative denial and advances the cursor together. Restart verifies that the cursor matches a prefix of the authenticated journal. The runtime requires trusted reconciliation and a second independent head check before private HTTP and workers can start.
 
+While still starting, the successor reconciles held intake reservations against the exact predecessor. It checks the bounded inventory and its counters before asking the recovery adapter to verify removal or retirement of the original staging bytes. Storage operations happen outside database transactions. The final transaction rechecks the inventory and releases exact charges. Unfinished uploads in current cases become `LOST`. A validated upload can become `ACCEPTED` when its complete, charged input already committed. Replayed denials remain in force. An unproven hold prevents protected startup. A failed startup candidate is recorded separately so the next attempt can still identify the last execution-bearing runtime.
+
 Hosted authentication and explicitly required recovery fail closed without an installed proof adapter. Ordinary synthetic loopback authentication can still start on a database with no replay cursor. The replayed database phase is `JOURNALED`. Durable t0 acknowledgement, full lifecycle cleanup, and the physical hosted proof and reconciliation adapters remain separate work.
 
 ## Fenced output cleanup

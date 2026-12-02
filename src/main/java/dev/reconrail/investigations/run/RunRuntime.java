@@ -45,7 +45,7 @@ import java.sql.Timestamp;import java.time.*;import java.util.UUID;import org.sp
                 tx.executeWithoutResult(status->{
                     limits();
                     jdbc.update("""
-                        UPDATE rr.runtime_incarnation SET state='EXITED',updated_at=?,row_version=row_version+1
+                        UPDATE rr.runtime_incarnation SET state='START_FAILED',updated_at=?,row_version=row_version+1
                         WHERE runtime_id=? AND state='STARTING'
                         """,Timestamp.from(clock.instant()),id);
                 });

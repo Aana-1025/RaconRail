@@ -16,6 +16,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @EnabledIfEnvironmentVariable(named="RR_REPLAY_TESTS",matches="1")
 class StartupReplayJdbcIT {
@@ -85,6 +86,7 @@ class StartupReplayJdbcIT {
         assertEquals(1,exact.reconciliations.get());
         assertEquals(2,setup.queryForObject("SELECT count(*) FROM rr.suppression WHERE operation_id IN (?,?)",
             Integer.class,caseIntent.commandId(),closure.commandId()));
+        reconcileActiveStaging(setup,jdbc,manager,previous,candidate,workspace,sibling,independent);
         var conflicting=new JournalIntent(UUID.randomUUID(),AuthorityScope.caseScope(account,1,workspace,sibling,3),
             PREPARED,PREPARED.minusSeconds(1),new byte[32],caseIntent.commandKey(),"FingerprintV1",null);
         try(var journal=journal()) {
@@ -100,6 +102,67 @@ class StartupReplayJdbcIT {
             Integer.class,conflicting.commandId()));
 
         reconcilePredecessorStaging(setup, jdbc, manager, previous, account, workspace, sibling, exit, exact);
+    }
+
+    private void reconcileActiveStaging(JdbcTemplate owner, JdbcTemplate jdbc, DataSourceTransactionManager manager,
+            UUID prior, UUID candidate, UUID workspace, UUID target, RecoveryAdmission.IndependentBarrier head) throws Exception {
+        UUID pending = UUID.randomUUID(), validated = UUID.randomUUID(), input = UUID.randomUUID();
+        Path original = Files.createDirectory(staging.resolve("protected"));
+        Path waitingFile = Files.writeString(original.resolve(pending.toString()), "unfinished pair");
+        Path validatedFile = Files.writeString(original.resolve(validated.toString()), "validated pair");
+        byte[] providerDigest = new byte[32], applicationDigest = new byte[32];
+        applicationDigest[0] = 1;
+        new TransactionTemplate(new DataSourceTransactionManager(owner.getDataSource())).executeWithoutResult(status -> {
+            for (UUID receipt : new UUID[]{pending,validated}) owner.update("""
+                INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,temporary_handle,
+                    received_bytes,slot_held,receipt_account_generation,receipt_case_generation,staging_incarnation,
+                    staged_charge_bytes,provider_sha256,application_sha256)
+                VALUES(?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,2,true,1,3,?,1024,?,?)
+                """, workspace,target,receipt,receipt.equals(pending)?"VALIDATING":"VALIDATED",receipt,
+                prior,providerDigest,applicationDigest);
+            owner.update("""
+                INSERT INTO rr.input_version(workspace_id,case_id,input_version_id,ordinal,intake_id,normalizer_version,
+                    provider_account,provider_sandbox,app_system,app_environment,context,context_digest,validation_system_ms)
+                VALUES(?,?,?,1,?,'test','acct','box','orders','sandbox','{}',?,0)
+                """,workspace,target,input,validated,new byte[32]);
+            owner.update("""
+                INSERT INTO rr.artifact(workspace_id,case_id,input_version_id,role,raw_bytes,sha256,logical_records)
+                VALUES(?,?,?,'provider',?,?,0),(?,?,?,'application',?,?,0)
+                """,workspace,target,input,new byte[]{1},providerDigest,workspace,target,input,new byte[]{2},applicationDigest);
+            owner.update("""
+                INSERT INTO rr.quota_allocation(workspace_id,case_id,allocation_id,resource_kind,resource_id,codec_version,
+                    state,reserved_bytes,charged_bytes)
+                VALUES(?,?,?,'INPUT_VERSION',?,'AccountingCodecV1','CHARGED',0,4096)
+                """,workspace,target,UUID.randomUUID(),input);
+            owner.update("UPDATE rr.workspace SET used_bytes=4096 WHERE workspace_id=?",workspace);
+            owner.update("UPDATE rr.service_admission SET staged_pairs=2,staged_bytes=2048 WHERE singleton=1");
+        });
+        var plan = new FixturePlan(prior,head,head);
+        var recovery = new StartupRecovery(jdbc,manager,Clock.systemUTC(),plan,false);
+        assertEquals("RECOVERY_STAGING_REMOVAL_UNPROVEN",
+            assertThrows(IllegalStateException.class,()->recovery.beforeReady(candidate,prior)).getCause().getMessage());
+        assertEquals("STARTING",owner.queryForObject("SELECT state FROM rr.runtime_incarnation WHERE runtime_id=?",String.class,candidate));
+        assertTrue(Files.exists(waitingFile));
+        assertTrue(Files.exists(validatedFile));
+
+        plan.originalStorage = original;
+        plan.afterRemoval = () -> owner.update("UPDATE rr.intake SET row_version=row_version+1 WHERE intake_id=?",pending);
+        assertEquals("RECOVERY_STAGING_CONFLICT",
+            assertThrows(IllegalStateException.class,()->recovery.beforeReady(candidate,prior)).getMessage());
+        assertEquals(2048L,owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class));
+        assertEquals("VALIDATED",owner.queryForObject("SELECT state FROM rr.intake WHERE intake_id=?",String.class,validated));
+        assertFalse(Files.exists(waitingFile));
+        assertFalse(Files.exists(validatedFile));
+
+        assertTrue(recovery.beforeReady(candidate,prior).matches(prior));
+        assertEquals("LOST",owner.queryForObject("SELECT state FROM rr.intake WHERE intake_id=?",String.class,pending));
+        assertEquals("ACCEPTED",owner.queryForObject("SELECT state FROM rr.intake WHERE intake_id=?",String.class,validated));
+        assertEquals(0L,owner.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1",Long.class));
+        assertEquals(0L,owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class));
+        assertEquals(4096L,owner.queryForObject("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,workspace));
+        assertEquals(2,owner.queryForObject("SELECT count(*) FROM rr.artifact WHERE input_version_id=?",Integer.class,input));
+        assertTrue(recovery.beforeReady(candidate,prior).matches(prior));
+        assertEquals(0L,owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class));
     }
 
     private void reconcilePredecessorStaging(JdbcTemplate owner, JdbcTemplate jdbc, DataSourceTransactionManager manager,
@@ -131,7 +194,7 @@ class StartupReplayJdbcIT {
             assertEquals(DeletionCleanup.Progress.WAITING,cleanup.step(work));
             assertTrue(Files.exists(originalFile));
             assertEquals(initial + 1024,owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class));
-            plan.originalHandle = originalFile;
+            plan.originalStorage = original;
             assertEquals(DeletionCleanup.Progress.ADVANCED,cleanup.step(work));
             assertFalse(Files.exists(originalFile));
             assertTrue(Files.exists(unrelatedFile));
@@ -164,7 +227,8 @@ class StartupReplayJdbcIT {
         private final RecoveryAdmission.IndependentBarrier latest;
         final AtomicInteger reads=new AtomicInteger();
         final AtomicInteger reconciliations=new AtomicInteger();
-        private Path originalHandle;
+        private Path originalStorage;
+        private Runnable afterRemoval = () -> {};
         FixturePlan(UUID predecessor,RecoveryAdmission.IndependentBarrier initial,RecoveryAdmission.IndependentBarrier latest){
             this.predecessor=predecessor;this.initial=initial;this.latest=latest;
         }
@@ -177,8 +241,11 @@ class StartupReplayJdbcIT {
         @Override public boolean reconcileStagedHandle(UUID id,UUID handle) throws IOException {
             assertEquals(predecessor,id);
             assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
-            if (originalHandle == null || !originalHandle.getFileName().toString().equals(handle.toString())) return false;
+            if (originalStorage == null) return false;
+            Path originalHandle = originalStorage.resolve(handle.toString());
             Files.deleteIfExists(originalHandle);
+            afterRemoval.run();
+            afterRemoval = () -> {};
             return Files.notExists(originalHandle);
         }
     }

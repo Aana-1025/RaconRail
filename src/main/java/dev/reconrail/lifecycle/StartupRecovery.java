@@ -52,12 +52,14 @@ public final class StartupRecovery {
     }
 
     private final JdbcSuppressionReplay store;
+    private final StartupStaging staging;
     private final Plan plan;
     private final boolean ordinaryLoopback;
 
     public StartupRecovery(JdbcTemplate jdbc, PlatformTransactionManager manager, Clock clock,
             Plan plan, boolean ordinaryLoopback) {
         this.store = new JdbcSuppressionReplay(jdbc,manager,clock);
+        this.staging = new StartupStaging(jdbc,manager);
         this.plan = plan;
         this.ordinaryLoopback = ordinaryLoopback;
     }
@@ -72,15 +74,17 @@ public final class StartupRecovery {
         if (plan == null) return null;
         if (predecessor == null) throw new IllegalStateException("RECOVERY_PREDECESSOR_REQUIRED");
         var admission = new RecoveryAdmission();
+        var exit = new VerifiedExit(predecessor, plan);
         try (var journal = plan.openLocalJournal()) {
             var head = journal.readLocalBarrier();
             journal.requireReplayable(head);
             admission.restoreEpoch(predecessor,head,plan,plan,verified -> {
                 apply(runtime,journal,verified);
                 plan.reconcile(runtime,verified);
+                staging.reconcile(runtime,exit);
                 journal.requireReplayable(verified);
             });
-            return new VerifiedExit(predecessor, plan);
+            return exit;
         } catch (IOException error) {
             throw new IllegalStateException("RECOVERY_AUTHORITY_UNAVAILABLE",error);
         }

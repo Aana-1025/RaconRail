@@ -11,6 +11,39 @@ class RunJdbcIT {
     @BeforeEach void setup(){lifecycle=new dev.reconrail.lifecycle.IoGate();String url=required("RR_TEST_JDBC_URL"),password=required("RR_TEST_JDBC_PASSWORD");ownerSource=source(url,required("RR_TEST_OWNER_USER"),required("RR_TEST_OWNER_PASSWORD"));controlSource=source(url,required("RR_TEST_JDBC_USER"),password);workerSource=source(url,required("RR_TEST_WORKER_USER"),required("RR_TEST_WORKER_PASSWORD"));maintenanceSource=source(url,required("RR_TEST_MAINTENANCE_USER"),required("RR_TEST_MAINTENANCE_PASSWORD"));owner=new JdbcTemplate(ownerSource);control=new JdbcTemplate(controlSource);worker=new JdbcTemplate(workerSource);maintenance=new JdbcTemplate(maintenanceSource);var runtimeTransactions=new DataSourceTransactionManager(maintenanceSource);runtime=new RunRuntime(maintenance,runtimeTransactions,CLOCK,new dev.reconrail.lifecycle.StartupRecovery(maintenance,runtimeTransactions,CLOCK,null,true),lifecycle);runtime.afterPropertiesSet();assertEquals(lifecycle.workIncarnation(),runtime.id());}
     @AfterEach void stop(){if(runtime!=null)runtime.destroy();}
 
+    @Test void startupFailureDoesNotReplaceTheExecutionPredecessor(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) {
+        UUID predecessor = runtime.id();
+        runtime.destroy();
+        var manager = new DataSourceTransactionManager(maintenanceSource);
+        var probes = new ArrayList<UUID>();
+        var plan = new dev.reconrail.lifecycle.StartupRecovery.Plan() {
+            @Override public void requireVerifiedExit(UUID id) throws java.io.IOException {
+                probes.add(id);
+                throw new java.io.IOException("FIXTURE_EXIT_UNAVAILABLE");
+            }
+            @Override public dev.reconrail.lifecycle.LocalIntentJournal openLocalJournal() throws java.io.IOException {
+                return new dev.reconrail.lifecycle.LocalIntentJournal(directory.resolve("startup.rrj"),
+                    Map.of("fixture",new javax.crypto.spec.SecretKeySpec(new byte[32],"HmacSHA256")),"fixture");
+            }
+            @Override public dev.reconrail.lifecycle.RecoveryAdmission.IndependentBarrier readIndependentBarrier(UUID id) {
+                throw new AssertionError("Missing exit proof must stop before the barrier");
+            }
+            @Override public void reconcile(UUID id,dev.reconrail.lifecycle.IntentJournal.LocalBarrier head) {
+                throw new AssertionError("Missing exit proof must stop before reconciliation");
+            }
+        };
+        var recovery = new dev.reconrail.lifecycle.StartupRecovery(maintenance,manager,CLOCK,plan,false);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var gate = new dev.reconrail.lifecycle.IoGate();
+            var candidate = new RunRuntime(maintenance,manager,CLOCK,recovery,gate);
+            assertThrows(IllegalStateException.class,candidate::afterPropertiesSet);
+            assertEquals("START_FAILED",owner.queryForObject("SELECT state FROM rr.runtime_incarnation WHERE runtime_id=?",
+                String.class,gate.workIncarnation()));
+            assertThrows(IllegalStateException.class,candidate::id);
+        }
+        assertEquals(List.of(predecessor,predecessor),probes);
+    }
+
     @Test void atomicAdmissionLostWakeAndPhysicalClaimsRemainBounded()throws Exception{
         Fixture a=seed(1),b=seed(2),c=seed(3);Task<RunWork> task=Tasks.oneTime("rr-analysis-run-v1",RunWork.class).execute((instance,context)->{});Serializer serializer=new WorkSerializer();SchedulerClient client=SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(controlSource),task).tableName("rr_internal.scheduled_tasks").serializer(serializer).build();RunService service=new RunService(control,new DataSourceTransactionManager(controlSource),CLOCK,new RunSchedulerProducer(client,task),lifecycle);
         var first=service.start(a.principal(),a.caseId(),"run_command_key_0001",request(a));var replay=service.start(a.principal(),a.caseId(),"run_command_key_0001",request(a));assertFalse(first.replay());assertTrue(replay.replay());assertEquals(first.view().id(),replay.view().id());
