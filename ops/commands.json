@@ -531,7 +531,7 @@
     "RR-16": {
       "security": {
         "status": "BLOCKED",
-        "reason": "Full deletion and closure require bounded cleanup and integrated command, session, fresh-auth and HTTP/browser verification"
+        "reason": "Full deletion and closure still require trusted predecessor staging proof and independently verified lifecycle adapters for destructive HTTP and browser acceptance"
       }
     },
     "RR-16.1": {
@@ -552,9 +552,14 @@
       }
     },
     "RR-16.2": {
+      "fault": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","startup-replay-integration"],
+        "scope": "Fresh same-subject Keycloak confirmation, once-only receipt with PostgreSQL and a local journal fixture, and sessionless Chromium status lookup. Protected destructive acceptance requires independent adapters."
+      },
       "security": {
         "status": "BLOCKED",
-        "reason": "Closure is gated on the integrated RR-16 lifecycle fence and one-use same-subject intent"
+        "reason": "Protected browser closure and predecessor-storage reconciliation require independently verified lifecycle adapters"
       }
     }
   }

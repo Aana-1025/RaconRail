@@ -124,9 +124,11 @@ def verify(root,env,evidence):
                 checks.append({'name':name,'status':'PASS'});print('PASS '+name,flush=True)
             def redirects(response,path):
                 return response.headers.get('Location') in (path,origin+path)
-            def login(browser,user,mutation=None):
-                r=browser.get(origin+'/oauth2/authorization/reconrail',allow_redirects=False,timeout=5);assert r.status_code in [302,303]
-                location=r.headers['Location'];parts=urlsplit(location);query=dict(parse_qsl(parts.query));check('S256 PKCE and state/nonce requested',query.get('code_challenge_method')=='S256' and bool(query.get('state')) and bool(query.get('nonce')) and query.get('scope')=='openid')
+            def login(browser,user,mutation=None,location=None,expected='/cases'):
+                if location is None:
+                    r=browser.get(origin+'/oauth2/authorization/reconrail',allow_redirects=False,timeout=5);assert r.status_code in [302,303]
+                    location=r.headers['Location']
+                parts=urlsplit(location);query=dict(parse_qsl(parts.query));check('S256 PKCE and state/nonce requested',query.get('code_challenge_method')=='S256' and bool(query.get('state')) and bool(query.get('nonce')) and query.get('scope')=='openid')
                 if mutation=='nonce':query['nonce']='wrong-nonce'
                 if mutation=='pkce':query['code_challenge']='A'*43
                 if mutation:location=urlunsplit((parts.scheme,parts.netloc,parts.path,urlencode(query),parts.fragment))
@@ -138,7 +140,7 @@ def verify(root,env,evidence):
                 callback=response.headers.get('Location','')
                 if not callback.startswith(origin+'/login/oauth2/code/reconrail?'):raise RuntimeError('Missing callback; submit status '+str(response.status_code)+'; profile action '+str('required-action' in response.text)+'; invalid credential '+str('Invalid username or password' in response.text)+'; cookie error '+str('Cookie not found' in response.text)+'; invalid request '+str('Invalid' in response.text))
                 response=browser.get(callback,allow_redirects=False,timeout=15)
-                if not redirects(response,'/cases'):
+                if not redirects(response,expected):
                     (evidence/'callback-result.json').write_text(json.dumps({'status':response.status_code,'redirect_path':urlsplit(response.headers.get('Location','')).path,'body_title':re.search(r'<title>([^<]{0,80})</title>',response.text).group(1) if re.search(r'<title>([^<]{0,80})</title>',response.text) else None}))
                 return response,callback
             availability=requests.get(origin+'/api/auth/availability',timeout=5)
@@ -150,6 +152,53 @@ def verify(root,env,evidence):
             check('session cookie flags',any(c.name=='rr_dev_session' for c in browser.cookies))
             stage='replay';replay=browser.get(callback,allow_redirects=False,timeout=10);check('used authorization code/state cannot sign in again',redirects(replay,'/sign-in?error=login'))
             stage='second-subject';other=BrowserSession();r,_=login(other,'bob');bob=other.get(origin+'/api/session',timeout=5);check('two subjects with same email stay isolated',bob.status_code==200 and bob.json()['accountId']!=alice['accountId'])
+            if os.environ.get('RR_REPLAY_TESTS')=='1':
+                stage='closure-reauthentication'
+                closing=BrowserSession();login(closing,'alice')
+                csrf_token=closing.get(origin+'/api/csrf',timeout=5).json()['token']
+                closure_headers={'Origin':origin,'X-CSRF-TOKEN':csrf_token,'Command-Key':'closure_sign_in_probe_001'}
+                close_url=origin+'/api/v1/account/closures'
+                close_body={'confirm':True,'expectedGeneration':alice['sessionGeneration'],'closureConfirmation':'A'*43}
+                check('ordinary sign-in cannot authorize account closure',
+                      closing.post(close_url,json=close_body,headers=closure_headers,timeout=5).status_code==403)
+                challenge=closing.post(origin+'/api/v1/account/closure-reauthentication',json={'confirm':True},
+                                       headers=closure_headers,allow_redirects=False,timeout=5)
+                location=challenge.headers.get('Location','')
+                check('dedicated closure login requests fresh OIDC authentication', challenge.status_code==303
+                      and dict(parse_qsl(urlsplit(location).query)).get('max_age')=='0')
+                continued=closing.get(origin+'/auth/closure-continue',allow_redirects=False,timeout=5)
+                check('closure continuation uses the same pending OIDC request', continued.status_code==303
+                      and continued.headers.get('Location')==location)
+                callback_response,_=login(closing,'alice',location=location,expected='/account')
+                check('fresh same-subject closure login returns to the account', redirects(callback_response,'/account'))
+                current=closing.get(origin+'/api/session',timeout=5)
+                confirmation=current.json().get('closureConfirmation','')
+                check('fresh closure confirmation is session-bound and noncacheable', current.status_code==200
+                      and re.fullmatch('[A-Za-z0-9_-]{43}',confirmation) and 'no-store' in current.headers.get('Cache-Control','')
+                      and 'closureConfirmation' not in browser.get(origin+'/api/session',timeout=5).json())
+                closure_headers.update({'X-CSRF-TOKEN':closing.get(origin+'/api/csrf',timeout=5).json()['token'],
+                                        'Command-Key':'closure_submit_probe_001'})
+                denied=closing.post(close_url,json={**close_body,'closureConfirmation':confirmation},headers=closure_headers,timeout=5)
+                check('confirmed closure fails closed without the journal adapter', denied.status_code==503
+                      and denied.json().get('code')=='dependency_unavailable' and closing.get(origin+'/api/session',timeout=5).status_code==200)
+                status_url=origin+'/api/v1/closure-status'
+                bad_receipt=requests.post(status_url,json={'receipt':'invalid'},headers={'Origin':origin},timeout=5)
+                unknown_receipt=requests.post(status_url,json={'receipt':'A'*43},headers={'Origin':origin},timeout=5)
+                check('anonymous receipt lookup rejects malformed and unknown receipts uniformly',
+                      bad_receipt.status_code==unknown_receipt.status_code==404
+                      and all(bad_receipt.json().get(field)==unknown_receipt.json().get(field)
+                              for field in ('type','title','status','detail','code'))
+                      and 'no-store' in unknown_receipt.headers.get('Cache-Control',''))
+                check('anonymous receipt lookup still requires the trusted origin',
+                      requests.post(status_url,json={'receipt':'A'*43},headers={'Origin':'https://foreign.invalid'},timeout=5).status_code==403)
+                unresolved=closing.get(origin+'/api/v1/commands/CLOSE_ACCOUNT/closure_submit_probe_001',timeout=5)
+                check('denied closure leaves no visible command effect', unresolved.status_code==404)
+                from verify_findings import verify_chromium
+                closure_cookie=next(cookie for cookie in closing.cookies if cookie.name=='rr_dev_session')
+                verify_chromium(root,env,evidence,'closure-browser.json',{
+                    'origin':origin,'cookie':closure_cookie.value,'profile':str(temp/'closure-browser-profile'),
+                    'closure':True,
+                },check)
             if os.environ.get('RR_CASE_FLOW')=='1':
                 stage='case-create';csrf=browser.get(origin+'/api/csrf',timeout=5).json();case_body={'title':'Restart boundary','purposeContext':{'purpose':'Compare two saved sandbox views'},'providerNamespace':{'provider':'stripe','accountId':'acct_demo','sandboxId':'sandbox_demo','livemode':False},'appNamespace':{'systemId':'demo_orders','environmentId':'sandbox'}};headers={'Origin':origin,'X-CSRF-TOKEN':csrf['token'],'Command-Key':'rr08_case_command_0001','Content-Type':'application/json'}
                 anonymous=requests.get(origin+'/api/v1/cases',timeout=5);check('anonymous case list is safe problem JSON',anonymous.status_code==401 and anonymous.headers.get('Content-Type','').startswith('application/problem+json') and anonymous.json().get('code')=='unauthenticated')

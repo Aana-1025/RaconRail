@@ -98,7 +98,25 @@ try {
     name:'rr_dev_session', value:fixture.cookie, url:origin.origin+'/', path:'/', httpOnly:true, sameSite:'Lax',
   });
   if (!cookie.success) throw new Error('Browser fixture cookie was unavailable');
-  if (fixture.usage) {
+  if (fixture.closure) {
+    await open('/account');
+    await check('Chromium hides closure controls when trusted infrastructure is unavailable',
+      "document.querySelector('h1')?.textContent === 'Workspace usage' && !document.querySelector('#close-account')");
+    await command('Network.clearBrowserCookies');
+    await open('/closure-status');
+    await check('Chromium opens the receipt form without a current session',
+      "document.querySelector('h1')?.textContent === 'Account closure status' && !!document.querySelector('#closure-receipt')");
+    await evaluate(`(() => {
+      const field = document.querySelector('#closure-receipt');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'A'.repeat(43));
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await check('Chromium accepts a receipt only through the explicit status action',
+      "document.querySelector('#closure-receipt').value.length === 43 && !document.querySelector('form button').disabled");
+    await click('form button');
+    await check('Chromium shows the generic unavailable receipt message and keeps it out of the URL',
+      "document.querySelector('[role=alert]')?.textContent === 'This receipt is invalid or has expired.' && !location.search && !location.hash");
+  } else if (fixture.usage) {
     await open('/cases');
     await check('Chromium shows the private Workspace usage entry', "!!document.querySelector('a[href=\"/account\"]')");
     await click('a[href="/account"]');

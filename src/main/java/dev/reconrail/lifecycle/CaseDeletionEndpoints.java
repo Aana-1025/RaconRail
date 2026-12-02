@@ -54,16 +54,24 @@ final class CaseDeletionEndpoints {
 
     @ExceptionHandler(CaseDeletionCommands.Problem.class)
     ResponseEntity<Map<String, Object>> failure(CaseDeletionCommands.Problem failure) {
+        return problemResponse(failure);
+    }
+
+    static ResponseEntity<Map<String, Object>> problemResponse(CaseDeletionCommands.Problem failure) {
         String id = UUID.randomUUID().toString();
         String title = switch (failure.code) {
             case "command_pending" -> "Deletion outcome pending";
             case "not_found" -> "Resource unavailable";
             case "precondition_required", "stale_resource" -> "Reload the case to confirm its current revision";
             case "dependency_unavailable" -> "Deletion service unavailable";
+            case "reauthentication_required" -> "Fresh closure confirmation required";
+            case "rate_limited" -> "Too many status requests";
             case "idempotency_conflict" -> "Deletion command conflict";
             default -> "Invalid request";
         };
-        return ResponseEntity.status(failure.status).cacheControl(CacheControl.noStore())
+        var response = ResponseEntity.status(failure.status).cacheControl(CacheControl.noStore());
+        if (failure.status == 429) response.header("Retry-After", "6");
+        return response
             .contentType(MediaType.APPLICATION_PROBLEM_JSON).body(Map.of("type", "urn:reconrail:problem:" + failure.code,
                 "title", title, "status", failure.status, "detail", title + ".", "instance", "urn:uuid:" + id,
                 "code", failure.code, "requestId", id));

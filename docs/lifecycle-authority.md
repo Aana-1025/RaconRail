@@ -50,3 +50,11 @@ Hosted authentication and explicitly required recovery fail closed without an in
 The maintenance adapter can remove one run's output after the current case or account generation has been fenced and PostgreSQL confirms a matching suppression, a journal sequence and no held case work. Each transaction removes the publication marker, up to 64 ordered findings, or the remaining manifests. Its retries leave run and allocation records intact for later cleanup. Database guards retain sealed-data immutability for ordinary writes and distinguish worker cleanup of unsealed private output from lifecycle cleanup.
 
 The caller must verify writer quiescence before releasing any execution or intake ownership. The adapter does not stop workers, set retention status, reclaim quota or implement a deletion endpoint.
+
+## Account closure confirmation and receipts
+
+Account closure starts a dedicated OIDC request with fresh authentication, PKCE, and the current account generation bound to the pending login. The callback verifies the issuer, subject, and authentication time before putting a short-lived confirmation in the protected session. The initial POST requires same-origin CSRF verification and an explicit confirmation. Browser navigation uses a fixed same-origin continuation URL so the app can reuse the pending redirect without putting the confirmation into a URL.
+
+The final command consumes the confirmation through the durable operation key in PostgreSQL. Only a confirmed fence returns a first acknowledgement with the random receipt. The journal and database store its SHA-256 digest. Retries can reconcile the original operation while the requesting authority is current, and cannot mint another receipt. A lost acknowledgement can leave the user without a receipt.
+
+The same-origin receipt endpoint uses the receipt alone and returns only lifecycle state and timestamps. Its per-source, per-receipt, and aggregate limits are local to the process and reset on restart. Normal status availability follows the 35-day suppression deadline, with an extension for an explicitly recorded unresolved retirement breach. Closure controls stay unavailable without the independent deletion journal adapter.

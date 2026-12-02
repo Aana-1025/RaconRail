@@ -161,13 +161,13 @@ final class CaseDeletionCommands {
         }
     }
 
-    private static Operation readOperation(ResultSet row) throws SQLException {
+    static Operation readOperation(ResultSet row) throws SQLException {
         return new Operation(row.getObject("operation_id", UUID.class), row.getString("phase"),
             instant(row, "active_removed_at"), instant(row, "retired_at"), instant(row, "deadline_base"),
             row.getBoolean("retention_breach"));
     }
 
-    private static Instant instant(ResultSet row, String column) throws SQLException {
+    static Instant instant(ResultSet row, String column) throws SQLException {
         var value = row.getTimestamp(column);
         return value == null ? null : value.toInstant();
     }
@@ -210,7 +210,7 @@ final class CaseDeletionCommands {
         }
     }
 
-    private static void requireKey(String key) {
+    static void requireKey(String key) {
         if (key == null || !key.matches("[A-Za-z0-9_-]{16,128}")) throw problem(400, "invalid_request");
     }
 }

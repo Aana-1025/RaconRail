@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.github.kagkarlsson.scheduler.Scheduler;
 import dev.reconrail.access.AccountBinder;
 import dev.reconrail.access.AppPrincipal;
+import dev.reconrail.access.ClosureConfirmation;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -379,6 +380,69 @@ class DeletionFenceJdbcIT {
             assertEquals(409, mvc.perform(postDelete(path, key, tag, "{\"expectedGeneration\":\"4\",\"confirm\":true}")
                 .principal(actor)).andReturn().getResponse().getStatus());
             assertEquals(1, journal.readLocalBarrier().sequence());
+        }
+    }
+
+    @Test void closureConsumesConfirmationOnceAndPersistsOnlyReceiptDigest() throws Exception {
+        var fixture = seed();
+        var neighbor = seed();
+        var principal = new AppPrincipal(fixture.account(), fixture.workspace(), 7, REQUESTED, REQUESTED, REQUESTED);
+        var foreign = new AppPrincipal(neighbor.account(), neighbor.workspace(), 7, REQUESTED, REQUESTED, REQUESTED);
+        var proof = new ClosureConfirmation(UUID.randomUUID(), fixture.account(), 7, REQUESTED,
+            ClosureConfirmation.randomSecret());
+        var expired = new ClosureConfirmation(UUID.randomUUID(), fixture.account(), 7, REQUESTED.minusSeconds(300),
+            ClosureConfirmation.randomSecret());
+        String key = "account_closure_probe_001";
+        try (var journal = journal()) {
+            var commands = new AccountClosureCommands(maintenance, CLOCK, gate, journal);
+            assertEquals(403, assertThrows(CaseDeletionCommands.Problem.class,
+                () -> commands.close(principal, expired, expired.secret(), 7, key)).status);
+            assertEquals(403, assertThrows(CaseDeletionCommands.Problem.class,
+                () -> commands.close(foreign, proof, proof.secret(), 7, key)).status);
+            assertEquals(0, journal.readLocalBarrier().sequence());
+
+            var actor = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                principal, null, java.util.List.of());
+            var session = new org.springframework.mock.web.MockHttpSession();
+            session.setAttribute("rr.closure.confirmation", proof);
+            var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(new AccountClosureEndpoints(commands)).build();
+            var accepted = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post("/api/v1/account/closures").contentType("application/json").header("Command-Key", key)
+                .session(session).principal(actor).content("""
+                    {"closureConfirmation":"%s","expectedGeneration":"7","confirm":true}
+                    """.formatted(proof.secret()))).andReturn().getResponse();
+            assertEquals(202, accepted.getStatus());
+            assertTrue(session.isInvalid());
+            assertEquals("no-store", accepted.getHeader("Cache-Control"));
+            var body = new tools.jackson.databind.json.JsonMapper().readTree(accepted.getContentAsString());
+            assertEquals(proof.id().toString(), body.path("operation").path("id").asString());
+            var receipt = body.path("statusReceipt").asString();
+            assertNotNull(receipt);
+            var digest = AccountClosureCommands.digest(receipt);
+            assertNotNull(digest);
+            assertArrayEquals(digest, owner.queryForObject("SELECT receipt_sha256 FROM rr.deletion_operation WHERE operation_id=?",
+                byte[].class, proof.id()));
+            assertEquals("FENCED", commands.status(digest).phase());
+            var receiptStatus = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post("/api/v1/closure-status").contentType("application/json")
+                .content("{\"receipt\":\"" + receipt + "\"}")).andReturn().getResponse();
+            assertEquals(200, receiptStatus.getStatus());
+            assertEquals("no-store", receiptStatus.getHeader("Cache-Control"));
+            var publicStatus = new tools.jackson.databind.json.JsonMapper().readTree(receiptStatus.getContentAsString());
+            assertEquals("FENCED", publicStatus.path("phase").asString());
+            assertEquals(java.util.Set.of("id", "phase", "deadlineBase", "retentionBreach"), publicStatus.propertyNames());
+            assertEquals(404, assertThrows(CaseDeletionCommands.Problem.class,
+                () -> commands.status(AccountClosureCommands.digest(ClosureConfirmation.randomSecret()))).status);
+            var replay = commands.close(principal, proof, proof.secret(), 7, key);
+            assertTrue(replay.replay());
+            assertNull(replay.accepted().statusReceipt());
+            assertEquals(403, assertThrows(CaseDeletionCommands.Problem.class,
+                () -> commands.close(principal, proof, proof.secret(), 7, "account_closure_probe_002")).status);
+            assertEquals(1, journal.readLocalBarrier().sequence());
+            assertEquals(404, assertThrows(CaseDeletionCommands.Problem.class, () -> commands.command(principal, key)).status);
+            assertEquals("ACTIVE", owner.queryForObject("SELECT state FROM rr.account WHERE account_id=?",
+                String.class, neighbor.account()));
         }
     }
 

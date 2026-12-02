@@ -34,17 +34,21 @@ final class DeletionFence {
         if (intent.scope().kind() != AuthorityScope.Kind.CASE || expectedRowVersion < 1) {
             throw new IllegalArgumentException("CASE_PRECONDITION_REQUIRED");
         }
-        return delete(intent, expectedRowVersion);
+        return delete(intent, expectedRowVersion, () -> {});
     }
 
     DenialCoordinator.Outcome closeAccount(JournalIntent intent) throws InterruptedException {
+        return closeAccount(intent, () -> {});
+    }
+
+    DenialCoordinator.Outcome closeAccount(JournalIntent intent, Runnable verifyNewConfirmation) throws InterruptedException {
         if (intent.scope().kind() != AuthorityScope.Kind.ACCOUNT || intent.receiptSha256() == null) {
             throw new IllegalArgumentException("CLOSURE_RECEIPT_DIGEST_REQUIRED");
         }
-        return delete(intent, 0);
+        return delete(intent, 0, verifyNewConfirmation);
     }
 
-    private DenialCoordinator.Outcome delete(JournalIntent intent, long rowVersion) throws InterruptedException {
+    private DenialCoordinator.Outcome delete(JournalIntent intent, long rowVersion, Runnable verifyNewConfirmation) throws InterruptedException {
         if (!intent.replayable()) throw new IllegalArgumentException("EXACT_DELETION_INTENT_REQUIRED");
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("DELETION_REQUIRES_TOP_LEVEL_TRANSACTIONS");
@@ -53,7 +57,10 @@ final class DeletionFence {
         // Durable pending denial survives an interruption before the journal append.
         transaction.executeWithoutResult(status -> {
             DeletionRecords.limits(jdbc);
-            if (records.prepare(intent)) prepareScope(intent.scope(), rowVersion);
+            if (records.prepare(intent)) {
+                verifyNewConfirmation.run();
+                prepareScope(intent.scope(), rowVersion);
+            }
         });
         return coordinator.deny(intent, receipt -> transaction.executeWithoutResult(status -> {
             DeletionRecords.limits(jdbc);

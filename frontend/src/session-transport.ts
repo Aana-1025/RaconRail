@@ -1,4 +1,4 @@
-export type SessionInfo = { accountId: string; workspaceId: string; sessionGeneration: string; expiresAt: string; capabilities: string[] };
+export type SessionInfo = { accountId: string; workspaceId: string; sessionGeneration: string; expiresAt: string; capabilities: string[]; closureConfirmation?: string };
 export class SessionTransport {
   private epoch = 0;
   private csrf?: string;

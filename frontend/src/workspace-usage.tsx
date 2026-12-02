@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router';
+import type { ReactNode } from 'react';
 import { useSession } from './cases';
 import type { CaseTransport, WorkspaceUsage } from './case-transport';
 import styles from './cases.module.css';
@@ -11,7 +12,7 @@ const counters = [
   ['availableBytes', 'Available at observation'],
 ] as const satisfies readonly (readonly [keyof WorkspaceUsage, string])[];
 
-export function WorkspaceUsagePage({ api }: { api: CaseTransport }) {
+export function WorkspaceUsagePage({ api, children }: { api: CaseTransport; children?: ReactNode }) {
   const { accountId, workspaceId, sessionGeneration } = useSession();
   const usage = useQuery({
     queryKey: ['workspace-usage', accountId, workspaceId, sessionGeneration],
@@ -34,6 +35,7 @@ export function WorkspaceUsagePage({ api }: { api: CaseTransport }) {
       {!usage.isFetching && usage.isError && <p className={styles.error} role="alert">Workspace usage is unavailable. Refresh to try again.</p>}
       {!usage.isFetching && !usage.isError && usage.data && <Snapshot usage={usage.data}/>}
     </section>
+    {children}
   </main>;
 }
 

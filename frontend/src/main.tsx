@@ -2,7 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { createBrowserRouter, RouterProvider } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Shell, Landing, Guide, Example, Unavailable, MissingPage } from './shell';
+import { Shell, Landing, Guide, Example, MissingPage } from './shell';
 import './global.css';
 import { SessionTransport } from './session-transport';
 import { SignIn } from './sign-in';
@@ -18,6 +18,8 @@ import { FindingsPage } from './findings';
 import { HistoryPage, ComparePage } from './history';
 import { WorkspaceUsagePage } from './workspace-usage';
 import { CaseOperationPage, CaseSettingsPage } from './case-settings';
+import { AccountClosurePanel, ClosureStatusPage } from './account-closure';
+import { ClosureTransport } from './closure-transport';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 const sessionTransport = new SessionTransport(()=>{queryClient.clear();});
@@ -25,6 +27,7 @@ const caseTransport = new CaseTransport(sessionTransport);
 const intakeTransport = new IntakeTransport(sessionTransport);
 const inputTransport = new InputTransport(sessionTransport);
 const runTransport = new RunTransport(sessionTransport);
+const closureTransport = new ClosureTransport(sessionTransport);
 sessionTransport.watch();
 const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/', element: <Landing/> }, { path: '/guide', element: <Guide/> },
@@ -44,8 +47,8 @@ const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/cases/:caseId/inputs/:inputId/review', element: <PrivateRoute transport={sessionTransport}><RunReviewPage inputs={inputTransport} runs={runTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/runs/:runId', element: <PrivateRoute transport={sessionTransport}><RunStatusPage runs={runTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/runs/:runId/findings/:findingId?', element: <PrivateRoute transport={sessionTransport}><FindingsPage runs={runTransport} cases={caseTransport}/></PrivateRoute> },
-  { path: '/account', element: <PrivateRoute transport={sessionTransport}><WorkspaceUsagePage api={caseTransport}/></PrivateRoute> },
-  { path: '/closure-status', element: <Unavailable/> },
+  { path: '/account', element: <PrivateRoute transport={sessionTransport}><WorkspaceUsagePage api={caseTransport}><AccountClosurePanel api={closureTransport}/></WorkspaceUsagePage></PrivateRoute> },
+  { path: '/closure-status', element: <ClosureStatusPage api={closureTransport}/> },
   { path: '*', element: <MissingPage/> },
 ]}]);
 ReactDOM.createRoot(document.getElementById('root')!).render(

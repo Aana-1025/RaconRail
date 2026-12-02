@@ -34,6 +34,15 @@ final class PrivateResponseGate extends OncePerRequestFilter {
 
     @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        if ("POST".equals(request.getMethod()) && switch (request.getRequestURI()) {
+            // The receipt endpoint uses its own capability. An accepted closure revokes
+            // the initiating session, so its command returns only scoped lifecycle facts.
+            case "/api/v1/closure-status", "/api/v1/account/closures" -> true;
+            default -> false;
+        }) {
+            chain.doFilter(request, response);
+            return;
+        }
         var authentication = SecurityContextHolder.getContext().getAuthentication();
         if (authentication == null || !(authentication.getPrincipal() instanceof AppPrincipal principal)) {
             chain.doFilter(request, response);
@@ -59,13 +68,15 @@ final class PrivateResponseGate extends OncePerRequestFilter {
         boolean operation = "GET".equals(request.getMethod()) && (
             (segments.size() == 4 && "operations".equals(segments.get(2)))
             || (segments.size() == 5 && "commands".equals(segments.get(2)) && "DELETE_CASE".equals(segments.get(3))));
+        boolean reauthentication = "POST".equals(request.getMethod())
+            && segments.equals(List.of("api", "v1", "account", "closure-reauthentication"));
         boolean direct = segments.size() >= 4 && "cases".equals(segments.get(2));
         AuthorityScope scope;
         long snapshot;
         try {
             scope = direct ? authority.ownedCase(principal.accountId(), principal.generation(), principal.workspaceId(),
                 UUID.fromString(segments.get(3))) : account;
-            snapshot = direct || session || operation ? -1 : gate.aggregateRevision(account);
+            snapshot = direct || session || operation || reauthentication ? -1 : gate.aggregateRevision(account);
             gate.withShared(scope, () -> authority.requireCurrent(scope));
         } catch (IllegalArgumentException | JdbcAuthorityProbe.NotCurrent unavailable) {
             unavailable(response, direct ? 404 : 401);
