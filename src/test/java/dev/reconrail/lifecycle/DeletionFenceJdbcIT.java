@@ -446,6 +446,37 @@ class DeletionFenceJdbcIT {
         }
     }
 
+    @Test void closureReceiptSurvivesTheNormalWindowUntilRetirementIsVerified() throws Exception {
+        var fixture = seed();
+        var principal = new AppPrincipal(fixture.account(), fixture.workspace(), 7, REQUESTED, REQUESTED, REQUESTED);
+        var proof = new ClosureConfirmation(UUID.randomUUID(), fixture.account(), 7, REQUESTED,
+            ClosureConfirmation.randomSecret());
+        try (var journal = journal()) {
+            var active = new AccountClosureCommands(maintenance, CLOCK, gate, journal);
+            var accepted = active.close(principal, proof, proof.secret(), 7, "account_retention_probe_01");
+            var digest = AccountClosureCommands.digest(accepted.accepted().statusReceipt());
+
+            var beforeDeadline = new AccountClosureCommands(maintenance,
+                Clock.offset(CLOCK, Duration.ofDays(31).minusNanos(1_000)), gate, journal);
+            assertFalse(beforeDeadline.status(digest).retentionBreach());
+            var onDeadline = new AccountClosureCommands(maintenance, Clock.offset(CLOCK, Duration.ofDays(31)), gate, journal);
+            assertTrue(onDeadline.status(digest).retentionBreach());
+
+            var pastWindow = new AccountClosureCommands(maintenance, Clock.offset(CLOCK, Duration.ofDays(35)), gate, journal);
+            var unresolved = pastWindow.status(digest);
+            assertEquals("FENCED", unresolved.phase());
+            assertTrue(unresolved.retentionBreach());
+            assertNull(unresolved.retiredAt());
+            assertFalse(owner.queryForObject("SELECT payload_retirement_verified FROM rr.suppression WHERE operation_id=?",
+                Boolean.class, proof.id()));
+
+            // Synthetic input to the status boundary. Physical verification belongs to the recovery adapter.
+            owner.update("UPDATE rr.suppression SET payload_retirement_verified=true WHERE operation_id=?", proof.id());
+            assertFalse(onDeadline.status(digest).retentionBreach());
+            assertEquals(404, assertThrows(CaseDeletionCommands.Problem.class, () -> pastWindow.status(digest)).status);
+        }
+    }
+
     private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder postDelete(
             String path, String key, String tag, String body) {
         var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)

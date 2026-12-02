@@ -103,17 +103,18 @@ final class AccountClosureCommands {
 
     CaseDeletionCommands.Operation status(byte[] digest) {
         if (digest == null) throw problem(404, "not_found");
+        var observedAt = java.sql.Timestamp.from(clock.instant().truncatedTo(ChronoUnit.MICROS));
         return read(() -> {
             var rows = jdbc.query("""
                 SELECT d.operation_id,d.phase,d.active_removed_at,d.retired_at,d.deadline_base,
-                    d.receipt_sha256,s.retention_breach
+                    d.receipt_sha256,(s.retention_breach OR (NOT s.payload_retirement_verified
+                        AND d.deadline_base + INTERVAL '744 hours' <= ?)) AS retention_breach
                 FROM rr.deletion_operation d JOIN rr.suppression s ON s.operation_id=d.operation_id
                 WHERE d.scope_kind='ACCOUNT' AND d.receipt_sha256=? AND d.fenced_commit_known
-                    AND d.journal_sequence>0 AND (s.retain_until>CURRENT_TIMESTAMP
-                        OR (s.retention_breach AND NOT s.payload_retirement_verified))
+                    AND d.journal_sequence>0 AND (s.retain_until>? OR NOT s.payload_retirement_verified)
                 LIMIT 2
                 """, (row, n) -> MessageDigest.isEqual(digest, row.getBytes("receipt_sha256"))
-                    ? CaseDeletionCommands.readOperation(row) : null, digest);
+                    ? CaseDeletionCommands.readOperation(row) : null, observedAt, digest, observedAt);
             if (rows.size() != 1 || rows.getFirst() == null) throw problem(404, "not_found");
             return rows.getFirst();
         });

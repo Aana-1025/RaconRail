@@ -134,7 +134,7 @@ export function ClosureStatusPage({ api }: { api: ClosureTransport }) {
       {operation && <div role="status"><p><strong>{phases[operation.phase]}</strong></p>
         {operation.activeRemovedAt && <p>Active data removed <time dateTime={operation.activeRemovedAt}>{operation.activeRemovedAt}</time></p>}
         {operation.retiredAt && <p>Retired <time dateTime={operation.retiredAt}>{operation.retiredAt}</time></p>}
-        {operation.retentionBreach && <p>Cleanup exceeded its retention deadline.</p>}
+        {operation.retentionBreach && <p>Backup retirement exceeded its retention deadline.</p>}
       </div>}
     </section>
   </main>;
