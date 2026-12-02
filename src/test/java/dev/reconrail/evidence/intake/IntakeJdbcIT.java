@@ -45,6 +45,23 @@ class IntakeJdbcIT {
         assertTrue(failures.size()<=1);if(!failures.isEmpty())assertEquals("INTAKE_AUTHORITY_CHANGED",failures.getFirst().getMessage());var accepted=intakes.detail(principal,caseId,UUID.fromString(pending.id()));assertEquals("ACCEPTED",accepted.state());assertEquals(1,scoped("SELECT count(*) FROM rr.input_version WHERE workspace_id=? AND case_id=?",Integer.class,workspace,caseId));assertEquals(1,scoped("SELECT count(*) FROM rr.quota_allocation WHERE workspace_id=? AND resource_kind='INPUT_VERSION'",Integer.class,workspace));assertEquals(scoped("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,workspace),scoped("SELECT sum(charged_bytes) FROM rr.quota_allocation WHERE workspace_id=? AND resource_kind='INPUT_VERSION'",Long.class,workspace));
     }
 
+    @Test void successorWorkerKeepsTheOriginalStagingChargePending() throws Exception {
+        UUID intake = UUID.fromString(submit("prior_staging_worker_01", provider(), application()).view().id());
+        long charge = jdbc.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class);
+        Path wrongRoot = Files.createDirectory(stagingRoot.resolve("successor"));
+        UUID handle = scoped("SELECT temporary_handle FROM rr.intake WHERE intake_id=?", UUID.class, intake);
+        var successor = new dev.reconrail.lifecycle.IoGate();
+        var authority = new dev.reconrail.lifecycle.JdbcAuthorityProbe(jdbc, controlTx);
+        var storage = new StagingStore(wrongRoot, 0, successor, authority);
+        var restarted = new ValidationWorker(new JdbcTemplate(worker), workerTx, clock, storage, successor);
+        assertEquals("STAGING_CONTINUITY_REQUIRED", assertThrows(IllegalStateException.class,
+            () -> restarted.execute(new IntakeWork(1, workspace, caseId, intake, 1, 1))).getMessage());
+        assertTrue(Files.exists(stagingRoot.resolve(handle.toString()).resolve("provider.json")));
+        assertEquals("VALIDATION_PENDING", intakes.detail(principal, caseId, intake).state());
+        assertEquals(charge, jdbc.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1", Long.class));
+        assertEquals(1L, jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1", Long.class));
+    }
+
     private IntakeService.Receipt submit(String key,byte[] provider,byte[] application){String boundary="rr-it-"+UUID.randomUUID();byte[] body=multipart(boundary,provider,application);return intakes.receive(principal,caseId,key,dev.reconrail.evidence.codec.EvidencePair.hash(provider),dev.reconrail.evidence.codec.EvidencePair.hash(application),"multipart/form-data; boundary="+boundary,null,(long)body.length,new ByteArrayInputStream(body));}
     private IntakeService.View await(String id)throws Exception{IntakeService.View last=null;for(int i=0;i<100;i++){last=intakes.detail(principal,caseId,UUID.fromString(id));if(Set.of("ACCEPTED","REJECTED","LOST","EXPIRED").contains(last.state()))return last;Thread.sleep(100);}fail("intake did not become terminal: state="+last.state()+", tasks="+new JdbcTemplate(maintenance).queryForList("SELECT task_name,task_instance,execution_time,picked,picked_by,last_failure,consecutive_failures FROM rr_internal.scheduled_tasks"));return null;}
     private void awaitCleanup()throws Exception{for(int i=0;i<50;i++){long slots=jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1",Long.class);long files=Files.list(stagingRoot).count();if(slots==0&&files==0)return;Thread.sleep(20);}fail("terminal intake did not release its staged slot and files");}

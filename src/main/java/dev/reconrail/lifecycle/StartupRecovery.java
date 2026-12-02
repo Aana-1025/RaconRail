@@ -18,15 +18,37 @@ public final class StartupRecovery {
     /** In-process proof issued after exact independent recovery admission. */
     public static final class VerifiedExit {
         private final UUID predecessor;
+        private final Plan plan;
 
-        private VerifiedExit(UUID predecessor) { this.predecessor = predecessor; }
+        private VerifiedExit(UUID predecessor, Plan plan) {
+            this.predecessor = predecessor;
+            this.plan = plan;
+        }
 
         boolean matches(UUID candidate) { return predecessor.equals(candidate); }
+        UUID predecessor() { return predecessor; }
+
+        boolean removeStaged(UUID incarnation, UUID handle) {
+            if (!matches(incarnation)) return false;
+            try {
+                return plan.reconcileStagedHandle(predecessor, handle);
+            } catch (IOException unavailable) {
+                return false;
+            }
+        }
     }
 
     public interface Plan extends RecoveryAdmission.PriorExitVerifier, RecoveryAdmission.IndependentBarrierReader {
         LocalIntentJournal openLocalJournal() throws IOException;
         void reconcile(UUID runtime, IntentJournal.LocalBarrier head) throws IOException;
+
+        /**
+         * Confirms that this exact handle is absent from the verified predecessor's original staging
+         * footprint, after removal if necessary, or that the entire footprint is verified retired.
+         * Use bounded local I/O and recovery evidence established independently of the successor's
+         * staging path. Calls are outside DB transactions and must be safe to repeat.
+         */
+        default boolean reconcileStagedHandle(UUID predecessor, UUID handle) throws IOException { return false; }
     }
 
     private final JdbcSuppressionReplay store;
@@ -58,7 +80,7 @@ public final class StartupRecovery {
                 plan.reconcile(runtime,verified);
                 journal.requireReplayable(verified);
             });
-            return new VerifiedExit(predecessor);
+            return new VerifiedExit(predecessor, plan);
         } catch (IOException error) {
             throw new IllegalStateException("RECOVERY_AUTHORITY_UNAVAILABLE",error);
         }

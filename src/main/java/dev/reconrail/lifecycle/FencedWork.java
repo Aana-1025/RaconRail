@@ -7,7 +7,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 /** Reconciles exact work ownership under the fenced case and admission row locks. */
 final class FencedWork {
-    record Staged(UUID intake, UUID handle, long charge, long version) { }
+    record Staged(UUID intake, UUID handle, UUID incarnation, long charge, long version) { }
     private record Run(UUID id, String phase, UUID slotRun, Long attempt, UUID runtime, UUID token) { }
 
     private final JdbcTemplate jdbc;
@@ -77,19 +77,22 @@ final class FencedWork {
         return proof != null && proof.matches(owner);
     }
 
-    Staged staged(AuthorityScope scope) {
+    Staged staged(AuthorityScope scope, StartupRecovery.VerifiedExit proof) {
+        UUID current = gate.workIncarnation();
+        UUID predecessor = proof == null ? current : proof.predecessor();
         var candidates = jdbc.query("""
-            SELECT i.intake_id,i.temporary_handle,i.staged_charge_bytes,i.row_version
+            SELECT i.intake_id,i.temporary_handle,i.staging_incarnation,i.staged_charge_bytes,i.row_version
             FROM rr.intake i
             WHERE i.workspace_id=? AND i.case_id=? AND i.receipt_account_generation=? AND i.receipt_case_generation=?
-                AND i.slot_held AND i.staging_incarnation=?
+                AND i.slot_held AND i.staging_incarnation IN (?,?)
                 AND NOT EXISTS (
                     SELECT 1 FROM rr.intake other WHERE other.temporary_handle=i.temporary_handle
                       AND (other.workspace_id,other.case_id,other.intake_id)<>(i.workspace_id,i.case_id,i.intake_id)
                 )
-            ORDER BY i.intake_id LIMIT 1 FOR UPDATE OF i
-            """, (rs, idx) -> new Staged(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getLong(3), rs.getLong(4)),
-            scope.workspaceId(), scope.resourceId(), scope.accountGeneration(), scope.resourceGeneration(), gate.workIncarnation());
+            ORDER BY (i.staging_incarnation=?) DESC,i.intake_id LIMIT 1 FOR UPDATE OF i
+            """, (rs, idx) -> new Staged(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
+                rs.getObject(3, UUID.class), rs.getLong(4), rs.getLong(5)),
+            scope.workspaceId(), scope.resourceId(), scope.accountGeneration(), scope.resourceGeneration(), current, predecessor, current);
         return candidates.isEmpty() ? null : candidates.getFirst();
     }
 
@@ -101,7 +104,7 @@ final class FencedWork {
                 AND receipt_account_generation=? AND receipt_case_generation=? AND staging_incarnation=?
                 AND slot_held AND staged_charge_bytes=? AND row_version=?
             """, scope.workspaceId(), scope.resourceId(), staged.intake(), staged.handle(), scope.accountGeneration(),
-            scope.resourceGeneration(), gate.workIncarnation(), staged.charge(), staged.version());
+            scope.resourceGeneration(), staged.incarnation(), staged.charge(), staged.version());
         if (changed == 0) return false;
         require(jdbc.update("""
             UPDATE rr.service_admission SET staged_pairs=staged_pairs-1,staged_bytes=staged_bytes-?,

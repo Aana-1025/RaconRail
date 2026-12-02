@@ -2,6 +2,7 @@ package dev.reconrail.lifecycle;
 
 import static org.junit.jupiter.api.Assertions.*;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
@@ -97,6 +98,48 @@ class StartupReplayJdbcIT {
         assertEquals(2L,setup.queryForObject("SELECT applied_sequence FROM rr.recovery_cursor WHERE singleton=1",Long.class));
         assertEquals(0,setup.queryForObject("SELECT count(*) FROM rr.deletion_operation WHERE operation_id=?",
             Integer.class,conflicting.commandId()));
+
+        reconcilePredecessorStaging(setup, jdbc, manager, previous, account, workspace, sibling, exit, exact);
+    }
+
+    private void reconcilePredecessorStaging(JdbcTemplate owner, JdbcTemplate jdbc, DataSourceTransactionManager manager,
+            UUID predecessor, UUID account, UUID workspace, UUID target, StartupRecovery.VerifiedExit exit,
+            FixturePlan plan) throws Exception {
+        var successor = new IoGate();
+        var scope = AuthorityScope.caseScope(account, 1, workspace, target, 3);
+        var intent = new JournalIntent(UUID.randomUUID(), scope, PREPARED, PREPARED, new byte[32],
+            "recovery_staging_001", "FingerprintV1", null);
+        UUID intake = UUID.randomUUID();
+        UUID handle = UUID.randomUUID();
+        Path original = Files.createDirectory(staging.resolve("original"));
+        Path unrelated = Files.createDirectory(staging.resolve("successor"));
+        Path originalFile = Files.writeString(original.resolve(handle.toString()), "original synthetic data");
+        Path unrelatedFile = Files.writeString(unrelated.resolve(handle.toString()), "unrelated synthetic data");
+        long initial = owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class);
+        owner.update("""
+            INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,temporary_handle,
+                received_bytes,slot_held,receipt_account_generation,receipt_case_generation,staging_incarnation,staged_charge_bytes)
+            VALUES(?,?,?,'LOST',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,1,true,1,3,?,1024)
+            """,workspace,target,intake,handle,predecessor);
+        owner.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs+1,staged_bytes=staged_bytes+1024 WHERE singleton=1");
+        var cleanup = new DeletionCleanup(jdbc,manager,successor,successor::workIncarnation,()->exit,
+            ignored->{fail("Successor storage cannot reconcile predecessor bytes");return false;});
+        try(var local = new LocalIntentJournal(staging.resolve("cleanup.rrj"),Map.of(KEY_ID,key),KEY_ID)) {
+            assertEquals(DenialCoordinator.Status.FENCED,
+                new DeletionFence(manager,Clock.systemUTC(),successor,local).deleteCase(intent,1).status());
+            var work = new CleanupSchedule.Work(1,intent.commandId(),3);
+            assertEquals(DeletionCleanup.Progress.WAITING,cleanup.step(work));
+            assertTrue(Files.exists(originalFile));
+            assertEquals(initial + 1024,owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class));
+            plan.originalHandle = originalFile;
+            assertEquals(DeletionCleanup.Progress.ADVANCED,cleanup.step(work));
+            assertFalse(Files.exists(originalFile));
+            assertTrue(Files.exists(unrelatedFile));
+            assertFalse(owner.queryForObject("SELECT slot_held FROM rr.intake WHERE intake_id=?",Boolean.class,intake));
+            assertEquals(initial,owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class));
+            cleanup.step(work);
+            assertEquals(initial,owner.queryForObject("SELECT staged_bytes FROM rr.service_admission WHERE singleton=1",Long.class));
+        }
     }
 
     private JdbcTemplate fixtureOwner() {
@@ -121,6 +164,7 @@ class StartupReplayJdbcIT {
         private final RecoveryAdmission.IndependentBarrier latest;
         final AtomicInteger reads=new AtomicInteger();
         final AtomicInteger reconciliations=new AtomicInteger();
+        private Path originalHandle;
         FixturePlan(UUID predecessor,RecoveryAdmission.IndependentBarrier initial,RecoveryAdmission.IndependentBarrier latest){
             this.predecessor=predecessor;this.initial=initial;this.latest=latest;
         }
@@ -130,5 +174,12 @@ class StartupReplayJdbcIT {
         }
         @Override public LocalIntentJournal openLocalJournal() throws IOException {return journal();}
         @Override public void reconcile(UUID runtime,IntentJournal.LocalBarrier head) {reconciliations.incrementAndGet();}
+        @Override public boolean reconcileStagedHandle(UUID id,UUID handle) throws IOException {
+            assertEquals(predecessor,id);
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+            if (originalHandle == null || !originalHandle.getFileName().toString().equals(handle.toString())) return false;
+            Files.deleteIfExists(originalHandle);
+            return Files.notExists(originalHandle);
+        }
     }
 }

@@ -18,6 +18,7 @@ final class DeletionCleanup {
     private final IoGate gate;
     private final FencedWork fencedWork;
     private final StagingDeletion staging;
+    private final Supplier<StartupRecovery.VerifiedExit> verifiedExit;
 
     private record Reconciliation(boolean advanced, FencedWork.Staged staged) { }
     private record Batch(Progress progress, AuthorityScope waitForWork) {
@@ -47,6 +48,7 @@ final class DeletionCleanup {
         this.gate = gate;
         this.fencedWork = new FencedWork(jdbc, runtime, verifiedExit, gate);
         this.staging = staging;
+        this.verifiedExit = verifiedExit;
     }
 
     Progress step(CleanupSchedule.Work work) {
@@ -87,14 +89,19 @@ final class DeletionCleanup {
     }
 
     private Progress reconcile(CleanupSchedule.Work work, AuthorityScope operationScope, AuthorityScope scope) {
+        var proof = verifiedExit.get();
         var result = transaction.execute(status -> {
             if (!lockReconciliation(work, operationScope, scope)) return new Reconciliation(false, null);
             if (fencedWork.suppressRun(scope)) return new Reconciliation(true, null);
-            return new Reconciliation(false, fencedWork.staged(scope));
+            return new Reconciliation(false, fencedWork.staged(scope, proof));
         });
         if (result.advanced()) return Progress.ADVANCED;
         var staged = result.staged();
-        if (staged == null || !staging.remove(staged.handle())) return Progress.WAITING;
+        if (staged == null) return Progress.WAITING;
+        boolean removed = gate.workIncarnation().equals(staged.incarnation())
+            ? staging.remove(staged.handle())
+            : proof != null && proof.removeStaged(staged.incarnation(), staged.handle());
+        if (!removed) return Progress.WAITING;
 
         // Filesystem removal completed with no database locks held. Revalidate the exact row
         // before releasing bytes so an interrupted or replayed cleanup can safely try again.

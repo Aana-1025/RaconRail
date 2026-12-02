@@ -1,12 +1,13 @@
 package dev.reconrail.investigations.run;
 
+import dev.reconrail.lifecycle.IoGate;
 import dev.reconrail.lifecycle.StartupRecovery;
 import java.sql.Timestamp;import java.time.*;import java.util.UUID;import org.springframework.beans.factory.DisposableBean;import org.springframework.beans.factory.InitializingBean;import org.springframework.beans.factory.annotation.Qualifier;import org.springframework.context.annotation.Profile;import org.springframework.jdbc.core.JdbcTemplate;import org.springframework.stereotype.Component;import org.springframework.transaction.PlatformTransactionManager;import org.springframework.transaction.support.TransactionTemplate;
 
 @Component @Profile("auth") public final class RunRuntime implements InitializingBean,DisposableBean {
-    private final UUID id=UUID.randomUUID();private final JdbcTemplate jdbc;private final TransactionTemplate tx;private final Clock clock;private final StartupRecovery recovery;private volatile boolean ready;
+    private final UUID id;private final JdbcTemplate jdbc;private final TransactionTemplate tx;private final Clock clock;private final StartupRecovery recovery;private volatile boolean ready;
     private StartupRecovery.VerifiedExit verifiedExit;
-    RunRuntime(@Qualifier("maintenanceJdbc")JdbcTemplate jdbc,@Qualifier("maintenanceTransactions")PlatformTransactionManager manager,Clock clock,StartupRecovery recovery){this.jdbc=jdbc;this.clock=clock;this.recovery=recovery;this.tx=new TransactionTemplate(manager);this.tx.setTimeout(5);}
+    RunRuntime(@Qualifier("maintenanceJdbc")JdbcTemplate jdbc,@Qualifier("maintenanceTransactions")PlatformTransactionManager manager,Clock clock,StartupRecovery recovery,IoGate gate){this.id=gate.workIncarnation();this.jdbc=jdbc;this.clock=clock;this.recovery=recovery;this.tx=new TransactionTemplate(manager);this.tx.setTimeout(5);}
     public UUID id(){if(!ready)throw new IllegalStateException("RUNTIME_NOT_READY");return id;}
     public StartupRecovery.VerifiedExit verifiedExit() { id(); return verifiedExit; }
     @Override public void afterPropertiesSet(){
