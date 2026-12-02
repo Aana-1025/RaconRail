@@ -200,6 +200,9 @@
     },
     "startup-replay-integration": {
       "argv": ["{python}","ops/verify_startup_replay.py"]
+    },
+    "protected-closure-integration": {
+      "argv": ["{python}","ops/verify_protected_closure.py"]
     }
   },
   "task_suites": {
@@ -529,6 +532,11 @@
       }
     },
     "RR-16": {
+      "http": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","protected-closure-integration"],
+        "scope": "Local supervisor, original staging path, separate test journal process, real Keycloak and Chromium account closure. No hosted recovery or physical copy retirement claim."
+      },
       "security": {
         "status": "BLOCKED",
         "reason": "Full deletion and closure still require trusted predecessor staging proof and independently verified lifecycle adapters for destructive HTTP and browser acceptance"

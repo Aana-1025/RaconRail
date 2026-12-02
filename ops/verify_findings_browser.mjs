@@ -98,7 +98,38 @@ try {
     name:'rr_dev_session', value:fixture.cookie, url:origin.origin+'/', path:'/', httpOnly:true, sameSite:'Lax',
   });
   if (!cookie.success) throw new Error('Browser fixture cookie was unavailable');
-  if (fixture.closure) {
+  if (fixture.protectedClosure) {
+    const identity = fixture.protectedClosure;
+    await open('/account');
+    await check('protected Chromium requires an explicit fresh sign-in intent',
+      "document.querySelector('[aria-labelledby=close-account] form button')?.disabled === true");
+    await click('[aria-labelledby=close-account] input[type=checkbox]');
+    await click('[aria-labelledby=close-account] form button');
+    await check('protected Chromium receives the actual Keycloak sign-in form',
+      `location.origin === ${JSON.stringify(new URL(identity.issuer).origin)} && !!document.querySelector('#kc-form-login')`);
+    await evaluate(`(() => {
+      document.querySelector('#username').value = ${JSON.stringify(identity.user)};
+      document.querySelector('#password').value = ${JSON.stringify(identity.password)};
+    })()`);
+    await click('#kc-login');
+    await check('fresh Keycloak sign-in returns to final closure confirmation',
+      `location.origin === ${JSON.stringify(origin.origin)} && location.pathname === '/account'
+        && document.querySelector('[aria-labelledby=close-account] form button')?.textContent === 'Permanently close account'
+        && document.querySelector('[aria-labelledby=close-account] form button').disabled`);
+    await click('[aria-labelledby=close-account] input[type=checkbox]');
+    await click('[aria-labelledby=close-account] form button');
+    await check('protected Chromium receives the once-only receipt after account closure',
+      `location.pathname === '/closure-status' && !location.search && !location.hash
+        && document.querySelector('#closure-receipt')?.value.length === 43
+        && document.body.textContent.includes('Closure accepted.')`);
+    await command('Network.clearBrowserCookies');
+    await click('form button');
+    await check('protected Chromium uses the receipt without any authenticated session',
+      "['Access revoked','Removing saved data','Active data removed','Finishing account retirement','Account retired'].includes(document.querySelector('[role=status] strong')?.textContent)");
+    await command('Page.reload');
+    await check('receipt is cleared when Chromium reloads the status screen',
+      "document.querySelector('#closure-receipt')?.value === '' && document.querySelector('form button')?.disabled === true");
+  } else if (fixture.closure) {
     await open('/account');
     await check('Chromium hides closure controls when trusted infrastructure is unavailable',
       "document.querySelector('h1')?.textContent === 'Workspace usage' && !document.querySelector('#close-account')");

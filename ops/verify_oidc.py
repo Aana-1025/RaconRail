@@ -152,6 +152,12 @@ def verify(root,env,evidence):
             check('session cookie flags',any(c.name=='rr_dev_session' for c in browser.cookies))
             stage='replay';replay=browser.get(callback,allow_redirects=False,timeout=10);check('used authorization code/state cannot sign in again',redirects(replay,'/sign-in?error=login'))
             stage='second-subject';other=BrowserSession();r,_=login(other,'bob');bob=other.get(origin+'/api/session',timeout=5);check('two subjects with same email stay isolated',bob.status_code==200 and bob.json()['accountId']!=alice['accountId'])
+            if os.environ.get('RR_PROTECTED_CLOSURE') == '1':
+                stage = 'protected-closure'
+                from verify_protected_closure import verify_protected
+                verify_protected(root,env,appenv,temp,evidence,app,origin,issuer,java,staging,
+                                 BrowserSession,login,browser,passwords['alice'],check)
+                return
             if os.environ.get('RR_REPLAY_TESTS')=='1':
                 stage='closure-reauthentication'
                 closing=BrowserSession();login(closing,'alice')
@@ -378,9 +384,10 @@ def verify(root,env,evidence):
         raise RuntimeError('OIDC integration failed at stage: '+stage) from None
     finally:
         if app:
-            app.terminate()
-            try:app.wait(timeout=15)
-            except subprocess.TimeoutExpired:app.kill();app.wait(timeout=10)
+            if app.poll() is None:
+                app.terminate()
+                try:app.wait(timeout=15)
+                except subprocess.TimeoutExpired:app.kill();app.wait(timeout=10)
             logfile.close()
         if container:run(['docker','rm','--force',container])
         (evidence/'oidc-checks.json').write_text(json.dumps({'checks':checks,'stage':stage,'image':IMAGE,'owned_app_exited':app is None or app.poll() is not None},indent=2)+'\n')
