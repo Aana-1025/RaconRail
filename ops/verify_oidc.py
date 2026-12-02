@@ -161,6 +161,20 @@ def verify(root,env,evidence):
                 listed=browser.get(origin+'/api/v1/cases',params={'state':'ACTIVE','pageSize':'1'},timeout=5);check('owned bounded list exposes visible page only',listed.status_code==200 and [v['id'] for v in listed.json()['items']]==[case_id] and 'total' not in listed.json())
                 foreign=other.get(origin+'/api/v1/cases/'+case_id,timeout=5);check('neighbor case detail is uniform not found',foreign.status_code==404 and foreign.json().get('code')=='not_found')
                 command=browser.get(origin+'/api/v1/commands/CREATE_CASE/rr08_case_command_0001',timeout=5);check('lost-response reconciliation resolves original effect',command.status_code==200 and command.json()=={'state':'COMMITTED','effectKind':'CASE','effectId':case_id})
+                if os.environ.get('RR_REPLAY_TESTS') == '1':
+                    stage = 'case-delete-transport'
+                    delete_url = origin + '/api/v1/cases/' + case_id + '/deletions'
+                    delete_headers = {**headers, 'Command-Key': 'case_delete_probe_001', 'If-Match': created.headers['ETag']}
+                    delete_body = {'expectedGeneration': case['generation'], 'confirm': True}
+                    rejected = browser.post(delete_url, json=delete_body, headers={'Origin': origin}, timeout=5)
+                    check('destructive case route requires CSRF', rejected.status_code == 403)
+                    unavailable = browser.post(delete_url, json=delete_body, headers=delete_headers, timeout=5)
+                    check('case deletion requires independent journal adapter',
+                          unavailable.status_code == 503 and unavailable.json()['code'] == 'dependency_unavailable'
+                          and 'no-store' in unavailable.headers.get('Cache-Control', ''))
+                    unresolved = browser.get(origin + '/api/v1/commands/DELETE_CASE/case_delete_probe_001', timeout=5)
+                    check('unavailable deletion creates no command effect', unresolved.status_code == 404)
+                    check('unavailable deletion preserves case access', browser.get(origin + '/api/v1/cases/' + case_id, timeout=5).status_code == 200)
                 if os.environ.get('RR_USAGE_FLOW') == '1':
                     stage = 'workspace-usage'
                     from verify_usage import verify_usage

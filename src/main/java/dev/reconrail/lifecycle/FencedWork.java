@@ -12,11 +12,13 @@ final class FencedWork {
 
     private final JdbcTemplate jdbc;
     private final Supplier<UUID> runtime;
+    private final Supplier<StartupRecovery.VerifiedExit> verifiedExit;
     private final IoGate gate;
 
-    FencedWork(JdbcTemplate jdbc, Supplier<UUID> runtime, IoGate gate) {
+    FencedWork(JdbcTemplate jdbc, Supplier<UUID> runtime, Supplier<StartupRecovery.VerifiedExit> verifiedExit, IoGate gate) {
         this.jdbc = jdbc;
         this.runtime = runtime;
+        this.verifiedExit = verifiedExit;
         this.gate = gate;
     }
 
@@ -35,7 +37,7 @@ final class FencedWork {
         if (runs.isEmpty()) return false;
         var run = runs.getFirst();
         if ("RUNNING".equals(run.phase())) {
-            if (!run.id().equals(run.slotRun()) || !Objects.equals(runtime.get(), run.runtime())) return false;
+            if (!run.id().equals(run.slotRun()) || !ownsRun(run.runtime())) return false;
             require(jdbc.update("""
                 UPDATE rr.run_attempt SET state='FAILED',failure_code='LIFECYCLE_SUPPRESSED',
                     stopped_at=greatest(started_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP,row_version=row_version+1
@@ -67,6 +69,12 @@ final class FencedWork {
             """, queued, queued) == 1);
         // The reservation remains charged to the case until its counted payload is removed.
         return true;
+    }
+
+    private boolean ownsRun(UUID owner) {
+        if (Objects.equals(runtime.get(), owner)) return true;
+        var proof = verifiedExit.get();
+        return proof != null && proof.matches(owner);
     }
 
     Staged staged(AuthorityScope scope) {

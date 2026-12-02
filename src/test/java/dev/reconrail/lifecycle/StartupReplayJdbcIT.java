@@ -76,7 +76,10 @@ class StartupReplayJdbcIT {
         assertThrows(IllegalStateException.class,()->new StartupRecovery(jdbc,manager,Clock.systemUTC(),null,true).requirePlan());
 
         var retry=new StartupRecovery(jdbc,manager,Clock.systemUTC(),exact,false);
-        retry.beforeReady(candidate,previous);
+        var exit = retry.beforeReady(candidate,previous);
+        assertTrue(exit.matches(previous));
+        assertFalse(exit.matches(candidate));
+        assertFalse(exit.matches(UUID.randomUUID()));
         assertEquals(2,exact.reads.get());
         assertEquals(1,exact.reconciliations.get());
         assertEquals(2,setup.queryForObject("SELECT count(*) FROM rr.suppression WHERE operation_id IN (?,?)",

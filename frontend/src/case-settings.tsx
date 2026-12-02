@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useParams } from 'react-router';
-import { ApiFailure, type CaseRevision, type CaseTransport, type PatchCase } from './case-transport';
+import { Link, useNavigate, useParams } from 'react-router';
+import { ApiFailure, type CaseRevision, type CaseTransport, type DeleteCaseIntent, type PatchCase } from './case-transport';
 import { useSession } from './cases';
 import styles from './cases.module.css';
 
@@ -23,12 +23,13 @@ export function CaseSettingsPage({ api }: { api: CaseTransport }) {
     <header className={styles.caseHeader}><div><h1 tabIndex={-1}>Case settings</h1></div></header>
     {revision.isPending ? <p role="status">Reading the current case revision…</p>
       : revision.isError ? <p className={styles.error} role="alert">Case settings are unavailable.</p>
-      : <Settings key={caseId} api={api} initial={revision.data}/>}
+      : <Settings key={caseId} api={api} initial={revision.data} canDelete={session.capabilities.includes('DELETE_CASE')}/>}
   </main>;
 }
 
-function Settings({ api, initial }: { api: CaseTransport; initial: CaseRevision }) {
+function Settings({ api, initial, canDelete }: { api: CaseTransport; initial: CaseRevision; canDelete: boolean }) {
   const queries = useQueryClient();
+  const navigate = useNavigate();
   const controller = useRef<AbortController>(undefined);
   const [current, setCurrent] = useState(initial);
   const [draft, setDraft] = useState<Draft>({});
@@ -37,6 +38,9 @@ function Settings({ api, initial }: { api: CaseTransport; initial: CaseRevision 
   const [stale, setStale] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
+  const [deleting, setDeleting] = useState<DeleteCaseIntent>();
+  const [deleteStatus, setDeleteStatus] = useState('');
   useEffect(() => {
     const active = new AbortController();
     controller.current = active;
@@ -45,6 +49,54 @@ function Settings({ api, initial }: { api: CaseTransport; initial: CaseRevision 
   const { value, etag } = current;
   const archived = value.state === 'ARCHIVED';
   const disabled = working || stale || Boolean(pending);
+
+  function openOperation(id: string) {
+    queries.removeQueries({ type: 'inactive' });
+    for (const key of ['cases', 'workspace-usage']) void queries.invalidateQueries({ queryKey: [key] });
+    void navigate('/operations/' + encodeURIComponent(id), { replace: true });
+  }
+
+  async function deleteCase(intent: DeleteCaseIntent) {
+    const signal = controller.current?.signal;
+    if (!signal || signal.aborted || working) return;
+    setDeleting(intent);
+    setConfirmed(false);
+    setWorking(true);
+    setDeleteStatus('Submitting deletion…');
+    try {
+      const operation = await api.deleteCase(intent, signal);
+      if (!signal.aborted) openOperation(operation.id);
+    } catch (failure) {
+      if (signal.aborted) return;
+      if (failure instanceof ApiFailure && failure.code === 'stale_resource') {
+        setDeleting(undefined);
+        setStale(true);
+        setError('The case revision changed. Load the current revision before confirming deletion again.');
+      } else {
+        setDeleteStatus('The deletion outcome is unconfirmed. Check this command before retrying.');
+      }
+    } finally {
+      if (!signal.aborted) setWorking(false);
+    }
+  }
+
+  async function checkDeletion(intent: DeleteCaseIntent) {
+    const signal = controller.current?.signal;
+    if (!signal || signal.aborted || working) return;
+    setWorking(true);
+    try {
+      const effect = await api.deletionEffect(intent.key, signal);
+      if (!signal.aborted && effect.state === 'COMMITTED' && effect.effectKind === 'OPERATION') {
+        openOperation(effect.effectId);
+        return;
+      }
+    } catch {
+      // An absent or pending effect carries no confirmation of deletion.
+    } finally {
+      if (!signal.aborted) setWorking(false);
+    }
+    if (!signal.aborted) setDeleteStatus('The deletion outcome is still unconfirmed.');
+  }
 
   async function send(intent: Intent) {
     const signal = controller.current?.signal;
@@ -104,6 +156,14 @@ function Settings({ api, initial }: { api: CaseTransport; initial: CaseRevision 
     if (Object.keys(patch).length > 0) void send({ patch, etag, key: crypto.randomUUID() });
   }
 
+  if (deleting) return <section className={styles.paper} aria-labelledby="delete-pending">
+    <h2 id="delete-pending">Case deletion</h2>
+    <p role="status">{deleteStatus}</p>
+    <button type="button" className={styles.secondary} disabled={working} onClick={() => void checkDeletion(deleting)}>Check outcome</button>
+    <button type="button" className={styles.secondary} disabled={working} onClick={() => void deleteCase(deleting)}>Retry the same command</button>
+    <Link className={styles.secondary} to="/cases">Back to cases</Link>
+  </section>;
+
   return <>
     <div aria-live="polite">{notice && <p role="status">{notice}</p>}</div>
     {error && <p className={styles.error} role="alert">{error}</p>}
@@ -139,7 +199,43 @@ function Settings({ api, initial }: { api: CaseTransport; initial: CaseRevision 
           onClick={() => void send({ patch: { state: archived ? 'ACTIVE' : 'ARCHIVED' }, etag, key: crypto.randomUUID() })}>
           {archived ? 'Reopen case' : 'Archive case'}
         </button>
+        {canDelete && <fieldset disabled={disabled}>
+          <legend>Delete case</legend>
+          <p>Deletion permanently removes this case, its evidence and results.</p>
+          <label><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)}/>
+            I confirm this case should be deleted.</label>
+          <button type="button" className={styles.secondary} disabled={!confirmed}
+            onClick={() => void deleteCase({ id: value.id, generation: value.generation, etag, key: crypto.randomUUID() })}>
+            Delete case
+          </button>
+        </fieldset>}
       </section>
     </div>
   </>;
+}
+
+export function CaseOperationPage({ api }: { api: CaseTransport }) {
+  const { operationId = '' } = useParams();
+  const session = useSession();
+  const status = useQuery({
+    queryKey: ['deletion-operation', session.accountId, session.sessionGeneration, operationId],
+    queryFn: ({ signal }) => api.operation(operationId, signal),
+  });
+  const message = {
+    PREPARING: 'The deletion command is pending.',
+    JOURNALED: 'The deletion intent is recorded. Access removal is pending.',
+    FENCED: 'Access has been removed. Cleanup is pending.',
+    CLEANING: 'Access has been removed. Cleanup is in progress.',
+    ACTIVE_DATA_REMOVED: 'Active case data has been removed. Backup retirement remains pending.',
+    RETIREMENT_PENDING: 'Active case data has been removed. Backup retirement remains pending.',
+    RETIRED: 'Data retirement is verified.',
+  } as const;
+  return <main className={styles.page}><section className={styles.paper}>
+    <h1 tabIndex={-1}>Case deletion status</h1>
+    {status.isPending ? <p role="status">Checking deletion status…</p>
+      : status.isError ? <p role="alert">Deletion status is unavailable.</p>
+      : <p role="status">{message[status.data.phase]} {status.data.retentionBreach && 'Retention is overdue.'}</p>}
+    <button type="button" className={styles.secondary} disabled={status.isFetching} onClick={() => void status.refetch()}>Refresh status</button>
+    <Link className={styles.secondary} to="/cases">Back to cases</Link>
+  </section></main>;
 }

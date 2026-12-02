@@ -48,13 +48,24 @@ final class PrivateResponseGate extends OncePerRequestFilter {
             return;
         }
         var account = AuthorityScope.account(principal.accountId(), principal.generation());
+        // The exact delete command can acknowledge only minimal lifecycle facts after
+        // its own case fence. The endpoint separately checks current ownership.
+        boolean delete = "POST".equals(request.getMethod()) && segments.size() == 5
+            && "cases".equals(segments.get(2)) && "deletions".equals(segments.get(4));
+        if (delete) {
+            gateAccountMetadata(request, response, chain, account);
+            return;
+        }
+        boolean operation = "GET".equals(request.getMethod()) && (
+            (segments.size() == 4 && "operations".equals(segments.get(2)))
+            || (segments.size() == 5 && "commands".equals(segments.get(2)) && "DELETE_CASE".equals(segments.get(3))));
         boolean direct = segments.size() >= 4 && "cases".equals(segments.get(2));
         AuthorityScope scope;
         long snapshot;
         try {
             scope = direct ? authority.ownedCase(principal.accountId(), principal.generation(), principal.workspaceId(),
                 UUID.fromString(segments.get(3))) : account;
-            snapshot = direct || session ? -1 : gate.aggregateRevision(account);
+            snapshot = direct || session || operation ? -1 : gate.aggregateRevision(account);
             gate.withShared(scope, () -> authority.requireCurrent(scope));
         } catch (IllegalArgumentException | JdbcAuthorityProbe.NotCurrent unavailable) {
             unavailable(response, direct ? 404 : 401);
@@ -65,10 +76,30 @@ final class PrivateResponseGate extends OncePerRequestFilter {
             return;
         }
 
-        var gated = new GatedResponse(response, gate, scope, current -> {
+        writeGated(request, response, chain, scope, current -> {
             if (snapshot >= 0) gate.requireAggregateRevision(account, snapshot);
             authority.requireCurrent(current);
         });
+    }
+
+    private void gateAccountMetadata(HttpServletRequest request, HttpServletResponse response, FilterChain chain,
+            AuthorityScope scope) throws IOException, ServletException {
+        try {
+            gate.withShared(scope, () -> authority.requireCurrent(scope));
+        } catch (JdbcAuthorityProbe.NotCurrent unavailable) {
+            unavailable(response, 401);
+            return;
+        } catch (Exception unavailable) {
+            if (unavailable instanceof InterruptedException) Thread.currentThread().interrupt();
+            unavailable(response, 503);
+            return;
+        }
+        writeGated(request, response, chain, scope, authority);
+    }
+
+    private void writeGated(HttpServletRequest request, HttpServletResponse response, FilterChain chain,
+            AuthorityScope scope, AuthorityProbe probe) throws IOException, ServletException {
+        var gated = new GatedResponse(response, gate, scope, probe);
         try {
             chain.doFilter(new HttpServletRequestWrapper(request) {
                 @Override public boolean isAsyncSupported() { return false; }

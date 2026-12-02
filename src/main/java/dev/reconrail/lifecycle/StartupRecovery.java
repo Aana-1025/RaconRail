@@ -15,6 +15,15 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 /** Protected startup runs here before the scheduler and authenticated HTTP chain can start. */
 public final class StartupRecovery {
+    /** In-process proof issued after exact independent recovery admission. */
+    public static final class VerifiedExit {
+        private final UUID predecessor;
+
+        private VerifiedExit(UUID predecessor) { this.predecessor = predecessor; }
+
+        boolean matches(UUID candidate) { return predecessor.equals(candidate); }
+    }
+
     public interface Plan extends RecoveryAdmission.PriorExitVerifier, RecoveryAdmission.IndependentBarrierReader {
         LocalIntentJournal openLocalJournal() throws IOException;
         void reconcile(UUID runtime, IntentJournal.LocalBarrier head) throws IOException;
@@ -36,9 +45,9 @@ public final class StartupRecovery {
             throw new IllegalStateException("RECOVERY_PROOF_ADAPTER_REQUIRED");
     }
 
-    public void beforeReady(UUID runtime, UUID predecessor) {
+    public VerifiedExit beforeReady(UUID runtime, UUID predecessor) {
         requirePlan();
-        if (plan == null) return;
+        if (plan == null) return null;
         if (predecessor == null) throw new IllegalStateException("RECOVERY_PREDECESSOR_REQUIRED");
         var admission = new RecoveryAdmission();
         try (var journal = plan.openLocalJournal()) {
@@ -49,6 +58,7 @@ public final class StartupRecovery {
                 plan.reconcile(runtime,verified);
                 journal.requireReplayable(verified);
             });
+            return new VerifiedExit(predecessor);
         } catch (IOException error) {
             throw new IllegalStateException("RECOVERY_AUTHORITY_UNAVAILABLE",error);
         }

@@ -13,6 +13,15 @@ export type WorkspaceUsage = {
 export type CreateCase = {title?:string;purposeContext:{purpose?:string};providerNamespace:{provider:'stripe';accountId:string;sandboxId:string;livemode:false};appNamespace:{systemId:string;environmentId:string}};
 export type PatchCase = { title?: string | null; purposeContext?: { purpose?: string }; state?: CaseView['state'] };
 export type CaseRevision = { value: CaseView; etag: string };
+export type CaseOperation = {
+  id: string;
+  phase: 'PREPARING' | 'JOURNALED' | 'FENCED' | 'CLEANING' | 'ACTIVE_DATA_REMOVED' | 'RETIREMENT_PENDING' | 'RETIRED';
+  deadlineBase: string;
+  activeRemovedAt?: string;
+  retiredAt?: string;
+  retentionBreach: boolean;
+};
+export type DeleteCaseIntent = { id: string; generation: string; etag: string; key: string };
 export class ApiFailure extends Error { constructor(readonly status:number,readonly code:string){super(code);} }
 
 export class CaseTransport {
@@ -41,6 +50,28 @@ export class CaseTransport {
     return this.session.privateRead(signal, async current =>
       this.withRevision(await this.request('/api/v1/cases/' + encodeURIComponent(id),
         { credentials: 'same-origin', cache: 'no-store', signal: current }), current));
+  }
+  deleteCase(intent: DeleteCaseIntent, signal: AbortSignal): Promise<CaseOperation> {
+    return this.session.privateRead(signal, async current => {
+      const csrf = await this.json<{token: string; headerName: string}>(await this.request('/api/csrf',
+        { credentials: 'same-origin', cache: 'no-store', signal: current }));
+      if (csrf.headerName !== 'X-CSRF-TOKEN') throw new ApiFailure(503, 'dependency_unavailable');
+      const response = await this.request('/api/v1/cases/' + encodeURIComponent(intent.id) + '/deletions', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: current,
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf.token, 'If-Match': intent.etag,
+          'Command-Key': intent.key },
+        body: JSON.stringify({ expectedGeneration: intent.generation, confirm: true }),
+      });
+      return this.json<CaseOperation>(response);
+    });
+  }
+  operation(id: string, signal: AbortSignal): Promise<CaseOperation> {
+    return this.session.privateRead(signal, async current => this.json<CaseOperation>(await this.request(
+      '/api/v1/operations/' + encodeURIComponent(id), { credentials: 'same-origin', cache: 'no-store', signal: current })));
+  }
+  deletionEffect(key: string, signal: AbortSignal): Promise<{state: string; effectKind: string; effectId: string}> {
+    return this.session.privateRead(signal, async current => this.json(await this.request(
+      '/api/v1/commands/DELETE_CASE/' + encodeURIComponent(key), { credentials: 'same-origin', cache: 'no-store', signal: current })));
   }
   patch(id: string, change: PatchCase, etag: string, key: string, signal?: AbortSignal): Promise<CaseRevision> {
     return this.session.privateRead(signal, async current => {

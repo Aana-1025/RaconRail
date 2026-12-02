@@ -17,7 +17,7 @@ import { RunReviewPage, RunStatusPage } from './runs';
 import { FindingsPage } from './findings';
 import { HistoryPage, ComparePage } from './history';
 import { WorkspaceUsagePage } from './workspace-usage';
-import { CaseSettingsPage } from './case-settings';
+import { CaseOperationPage, CaseSettingsPage } from './case-settings';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 const sessionTransport = new SessionTransport(()=>{queryClient.clear();});
@@ -34,6 +34,7 @@ const router = createBrowserRouter([{ element: <Shell/>, children: [
   { path: '/cases/new', element: <PrivateRoute transport={sessionTransport}><CreateCasePage api={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId', element: <PrivateRoute transport={sessionTransport}><CaseDetailPage api={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/settings', element: <PrivateRoute transport={sessionTransport}><CaseSettingsPage api={caseTransport}/></PrivateRoute> },
+  { path: '/operations/:operationId', element: <PrivateRoute transport={sessionTransport}><CaseOperationPage api={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/history', element: <PrivateRoute transport={sessionTransport}><HistoryPage inputs={inputTransport} runs={runTransport} cases={caseTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/compare', element: <PrivateRoute transport={sessionTransport}><ComparePage inputs={inputTransport} runs={runTransport}/></PrivateRoute> },
   { path: '/cases/:caseId/intakes', element: <PrivateRoute transport={sessionTransport}><IntakePage api={intakeTransport}/></PrivateRoute> },

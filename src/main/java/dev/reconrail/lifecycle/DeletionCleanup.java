@@ -35,12 +35,17 @@ final class DeletionCleanup {
 
     DeletionCleanup(JdbcTemplate jdbc, DataSourceTransactionManager manager, IoGate gate,
             Supplier<UUID> runtime, StagingDeletion staging) {
+        this(jdbc, manager, gate, runtime, () -> null, staging);
+    }
+
+    DeletionCleanup(JdbcTemplate jdbc, DataSourceTransactionManager manager, IoGate gate,
+            Supplier<UUID> runtime, Supplier<StartupRecovery.VerifiedExit> verifiedExit, StagingDeletion staging) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setTimeout(5);
         this.output = new FencedOutputCleanup(jdbc, manager);
         this.gate = gate;
-        this.fencedWork = new FencedWork(jdbc, runtime, gate);
+        this.fencedWork = new FencedWork(jdbc, runtime, verifiedExit, gate);
         this.staging = staging;
     }
 

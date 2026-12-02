@@ -5,8 +5,10 @@ import java.sql.Timestamp;import java.time.*;import java.util.UUID;import org.sp
 
 @Component @Profile("auth") public final class RunRuntime implements InitializingBean,DisposableBean {
     private final UUID id=UUID.randomUUID();private final JdbcTemplate jdbc;private final TransactionTemplate tx;private final Clock clock;private final StartupRecovery recovery;private volatile boolean ready;
+    private StartupRecovery.VerifiedExit verifiedExit;
     RunRuntime(@Qualifier("maintenanceJdbc")JdbcTemplate jdbc,@Qualifier("maintenanceTransactions")PlatformTransactionManager manager,Clock clock,StartupRecovery recovery){this.jdbc=jdbc;this.clock=clock;this.recovery=recovery;this.tx=new TransactionTemplate(manager);this.tx.setTimeout(5);}
     public UUID id(){if(!ready)throw new IllegalStateException("RUNTIME_NOT_READY");return id;}
+    public StartupRecovery.VerifiedExit verifiedExit() { id(); return verifiedExit; }
     @Override public void afterPropertiesSet(){
         recovery.requirePlan();
         UUID predecessor=tx.execute(status->{
@@ -27,7 +29,7 @@ import java.sql.Timestamp;import java.time.*;import java.util.UUID;import org.sp
             return previous;
         });
         try {
-            recovery.beforeReady(id,predecessor);
+            verifiedExit=recovery.beforeReady(id,predecessor);
             tx.executeWithoutResult(status->{
                 limits();
                 if(jdbc.update("""

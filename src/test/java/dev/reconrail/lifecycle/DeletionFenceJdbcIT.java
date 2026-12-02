@@ -342,6 +342,54 @@ class DeletionFenceJdbcIT {
         }
     }
 
+    @Test void caseDeleteTransportReconcilesAnExactCommandAfterPayloadRemoval() throws Exception {
+        var target = seed();
+        var neighbor = seed();
+        var principal = new AppPrincipal(target.account(), target.workspace(), 7, REQUESTED, REQUESTED, REQUESTED);
+        var foreign = new AppPrincipal(neighbor.account(), neighbor.workspace(), 7, REQUESTED, REQUESTED, REQUESTED);
+        var actor = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+            principal, null, java.util.List.of());
+        var neighborActor = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+            foreign, null, java.util.List.of());
+        String path = "/api/v1/cases/" + target.target() + "/deletions";
+        String tag = "\"case-" + target.target() + "-1\"";
+        String key = "case_delete_transport_001";
+        String body = "{\"expectedGeneration\":\"3\",\"confirm\":true}";
+        try (var journal = journal()) {
+            var commands = new CaseDeletionCommands(maintenance, CLOCK, gate, journal);
+            var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new CaseDeletionEndpoints(commands)).build();
+            var wrongOwner = mvc.perform(postDelete(path, key, tag, body).principal(neighborActor)).andReturn().getResponse();
+            assertEquals(404, wrongOwner.getStatus());
+            assertEquals(428, mvc.perform(postDelete(path, key, null, body).principal(actor)).andReturn().getResponse().getStatus());
+            assertEquals(412, mvc.perform(postDelete(path, key, "\"case-" + target.target() + "-2\"", body).principal(actor))
+                .andReturn().getResponse().getStatus());
+            assertEquals(0, journal.readLocalBarrier().sequence());
+            var accepted = mvc.perform(postDelete(path, key, tag, body).principal(actor)).andReturn().getResponse();
+            assertEquals(202, accepted.getStatus());
+            var operationUrl = accepted.getHeader("Location");
+            assertNotNull(operationUrl);
+            var operationId = UUID.fromString(operationUrl.substring(operationUrl.lastIndexOf('/') + 1));
+            assertEquals("FENCED", commands.operation(principal, operationId).phase());
+            assertEquals(404, mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get(operationUrl).principal(neighborActor)).andReturn().getResponse().getStatus());
+            drain(cleanup(), new CleanupSchedule.Work(1, operationId, 3));
+            assertEquals("ACTIVE_DATA_REMOVED", commands.operation(principal, operationId).phase());
+            assertEquals(operationId, commands.command(principal, key).effectId());
+            assertEquals(200, mvc.perform(postDelete(path, key, tag, body).principal(actor)).andReturn().getResponse().getStatus());
+            assertEquals(409, mvc.perform(postDelete(path, key, tag, "{\"expectedGeneration\":\"4\",\"confirm\":true}")
+                .principal(actor)).andReturn().getResponse().getStatus());
+            assertEquals(1, journal.readLocalBarrier().sequence());
+        }
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder postDelete(
+            String path, String key, String tag, String body) {
+        var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+            .contentType("application/json").header("Command-Key", key).content(body);
+        if (tag != null) request.header("If-Match", tag);
+        return request;
+    }
+
     @Test void parentKeepsAChildWithUnknownJournalOutcomeUntilItsOwnFenceConfirms() throws Exception {
         var fixture = seed();
         var child = fixture.caseIntent();

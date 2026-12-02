@@ -20,7 +20,7 @@ class CleanupTaskConfiguration {
     Task<CleanupSchedule.Work> deletionCleanupTask(@Qualifier("maintenanceJdbc") JdbcTemplate maintenance,
             @Qualifier("maintenanceTransactions") DataSourceTransactionManager manager, IoGate gate,
             RunRuntime runtime, StagingDeletion staging) {
-        return task(new DeletionCleanup(maintenance, manager, gate, runtime::id, staging));
+        return task(new DeletionCleanup(maintenance, manager, gate, runtime::id, runtime::verifiedExit, staging));
     }
 
     static Task<CleanupSchedule.Work> task(DeletionCleanup cleanup) {

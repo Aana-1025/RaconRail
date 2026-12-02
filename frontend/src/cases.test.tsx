@@ -5,6 +5,7 @@ import { describe,expect,it,vi } from 'vitest';
 import { CaseTransport } from './case-transport';
 import { SessionTransport } from './session-transport';
 import { CaseDetailPage,CasesHome,CreateCasePage,PrivateRoute } from './cases';
+import { CaseOperationPage, CaseSettingsPage } from './case-settings';
 
 const session={accountId:'00000000-0000-4000-8000-000000000801',workspaceId:'00000000-0000-4000-8000-000000000802',sessionGeneration:'1',expiresAt:new Date(Date.now()+60_000).toISOString(),capabilities:[]};
 const item={id:'00000000-0000-4000-8000-000000000803',title:'Order review',purposeContext:{purpose:'Compare saved views'},namespaces:{provider:{provider:'stripe' as const,accountId:'acct_demo',sandboxId:'sandbox_demo',livemode:false as const},application:{systemId:'orders',environmentId:'test'}},state:'ACTIVE' as const,generation:'1',createdAt:'2026-11-21T05:00:00Z',updatedAt:'2026-11-21T05:00:00Z'};
@@ -27,4 +28,38 @@ describe('Orbit private case workflow',()=>{
   it('offers sign-in without leaking a stale private list',async()=>{
     const request=vi.fn().mockResolvedValue(new Response(null,{status:401}));setup('/cases',request);expect(await screen.findByRole('heading',{name:'Sign in to continue.'})).toBeTruthy();expect(screen.queryByText('Order review')).toBeNull();
   });
+});
+
+it('hides case data while deletion is pending and checks the original command without resubmitting', async () => {
+  const operation = { id: '00000000-0000-4000-8000-000000000804', phase: 'CLEANING',
+    deadlineBase: '2026-12-02T05:00:00Z', retentionBreach: false };
+  const request = vi.fn()
+    .mockResolvedValueOnce(Response.json({ ...session, capabilities: ['DELETE_CASE'] }))
+    .mockResolvedValueOnce(Response.json(item, { headers: { ETag: '"case-fixture-1"' } }))
+    .mockResolvedValueOnce(Response.json({ token: 'csrf', headerName: 'X-CSRF-TOKEN' }))
+    .mockResolvedValueOnce(Response.json({ code: 'command_pending' }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ state: 'COMMITTED', effectKind: 'OPERATION', effectId: operation.id }))
+    .mockResolvedValueOnce(Response.json(operation));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const transport = new SessionTransport(() => client.clear(), request);
+  const api = new CaseTransport(transport, request);
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/cases/' + item.id + '/settings']}>
+    <PrivateRoute transport={transport}><Routes>
+      <Route path="/cases/:caseId/settings" element={<CaseSettingsPage api={api}/>}/>
+      <Route path="/operations/:operationId" element={<CaseOperationPage api={api}/>}/>
+    </Routes></PrivateRoute>
+  </MemoryRouter></QueryClientProvider>);
+  const submit = await screen.findByRole('button', { name: 'Delete case' });
+  expect((submit as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(submit);
+  expect(await screen.findByText(/outcome is unconfirmed/)).toBeTruthy();
+  expect(screen.queryByDisplayValue(item.title)).toBeNull();
+  const init = request.mock.calls[3][1] as RequestInit;
+  const key = new Headers(init.headers).get('Command-Key');
+  expect(key).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Check outcome' }));
+  expect(await screen.findByText(/Cleanup is in progress/)).toBeTruthy();
+  expect(request).toHaveBeenNthCalledWith(5, '/api/v1/commands/DELETE_CASE/' + key, expect.objectContaining({ cache: 'no-store' }));
+  expect(request.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
 });
