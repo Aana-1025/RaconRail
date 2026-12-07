@@ -9,6 +9,9 @@ interface LensProps {
   playing: boolean;
 }
 
+const responseMs = 52;
+const floatPeriodMs = 8000;
+
 export default function ComparisonLens({ angle, playing }: LensProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const update = useRef<(pose: LensProps) => void>(undefined);
@@ -27,7 +30,7 @@ export default function ComparisonLens({ angle, playing }: LensProps) {
     const scene = new Scene();
     const camera = new OrthographicCamera(-2.15, 2.15, 2.15, -2.15, 0.1, 30);
     camera.position.z = 8;
-    const geometry = new TorusGeometry(1.55, 0.43, 28, 96);
+    const geometry = new TorusGeometry(1.55, 0.43, 24, 80);
     const material = new MeshPhysicalMaterial({
       color: '#d9bff0', metalness: 0.08, roughness: 0.29, clearcoat: 0.48, clearcoatRoughness: 0.3,
     });
@@ -47,6 +50,7 @@ export default function ComparisonLens({ angle, playing }: LensProps) {
     let elapsed = 0;
     let inView = !('IntersectionObserver' in window);
     let lost = false;
+    let painted = false;
     let width = 0;
     let height = 0;
     let ratio = 0;
@@ -61,18 +65,22 @@ export default function ComparisonLens({ angle, playing }: LensProps) {
       const turn = pose.angle * Math.PI / 180;
       const targetX = 0.25 + Math.cos(turn) * 0.18 + hoverY;
       const targetY = -0.35 + Math.sin(turn) * 0.66 + hoverX;
-      const blend = pose.playing ? 1 - Math.exp(-delta / 88) : 1;
+      const blend = pose.playing && painted ? 1 - Math.exp(-delta / responseMs) : 1;
       lens.rotation.x += (targetX - lens.rotation.x) * blend;
       lens.rotation.y += (targetY - lens.rotation.y) * blend;
-      lens.position.y = pose.playing ? Math.sin(elapsed * 2 * Math.PI / 10000) * 0.035 : 0;
+      lens.position.y = pose.playing ? Math.sin(elapsed * 2 * Math.PI / floatPeriodMs) * 0.035 : 0;
       try {
         renderer.render(scene, camera);
       } catch {
         lost = true;
+        painted = false;
         delete canvas.dataset.painted;
         return;
       }
-      canvas.dataset.painted = 'true';
+      if (!painted) {
+        painted = true;
+        canvas.dataset.painted = 'true';
+      }
       if (pose.playing) requestPaint();
     }
 
@@ -108,17 +116,15 @@ export default function ComparisonLens({ angle, playing }: LensProps) {
     }
 
     function move(event: PointerEvent) {
-      if (!pose.playing || event.pointerType === 'touch') return;
-      const rect = canvas.getBoundingClientRect();
-      hoverX = ((event.clientX - rect.left) / rect.width - 0.5) * 0.35;
-      hoverY = ((event.clientY - rect.top) / rect.height - 0.5) * -0.32;
+      if (!pose.playing || event.pointerType === 'touch' || !width || !height) return;
+      hoverX = (event.offsetX / width - 0.5) * 0.35;
+      hoverY = (event.offsetY / height - 0.5) * -0.32;
       requestPaint();
     }
 
     function visibilityChanged() {
       if (!inView || document.hidden) {
-        hoverX = 0;
-        hoverY = 0;
+        clearHover();
         stop();
       } else requestPaint();
     }
@@ -126,6 +132,7 @@ export default function ComparisonLens({ angle, playing }: LensProps) {
     function contextLost(event: Event) {
       event.preventDefault();
       lost = true;
+      painted = false;
       stop();
       delete canvas.dataset.painted;
     }
