@@ -1,10 +1,11 @@
 // Chromium integration test for the disposable local OIDC and findings fixture.
 import { spawn } from 'node:child_process';
-import { readFile, access } from 'node:fs/promises';
+import { readFile, access, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyHistory } from './verify_history_browser.mjs';
+import { verifyOrbit } from './verify_orbit_browser.mjs';
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -94,11 +95,19 @@ try {
   const amount = fixture.path+'/'+fixture.amountId;
   const state = fixture.path+'/'+fixture.stateId+'#observations';
   const detail = 'article[aria-labelledby="finding-detail-title"]';
-  const cookie = await command('Network.setCookie', {
-    name:'rr_dev_session', value:fixture.cookie, url:origin.origin+'/', path:'/', httpOnly:true, sameSite:'Lax',
-  });
-  if (!cookie.success) throw new Error('Browser fixture cookie was unavailable');
-  if (fixture.protectedClosure) {
+  if (!fixture.orbit) {
+    const cookie = await command('Network.setCookie', {
+      name:'rr_dev_session', value:fixture.cookie, url:origin.origin+'/', path:'/', httpOnly:true, sameSite:'Lax',
+    });
+    if (!cookie.success) throw new Error('Browser fixture cookie was unavailable');
+  }
+  if (fixture.orbit) {
+    const saveScreenshot = async width => {
+      const { data } = await command('Page.captureScreenshot', { format:'png' });
+      await writeFile(join(fixture.screenshots, `orbit-${width}.png`), Buffer.from(data, 'base64'));
+    };
+    await verifyOrbit({ open, check, evaluate, command, saveScreenshot });
+  } else if (fixture.protectedClosure) {
     const identity = fixture.protectedClosure;
     await open('/account');
     await check('protected Chromium requires an explicit fresh sign-in intent',

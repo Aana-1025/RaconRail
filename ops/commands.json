@@ -203,6 +203,9 @@
     },
     "protected-closure-integration": {
       "argv": ["{python}","ops/verify_protected_closure.py"]
+    },
+    "orbit-browser": {
+      "argv": ["{node}","ops/verify_orbit.mjs"]
     }
   },
   "task_suites": {
@@ -568,6 +571,13 @@
       "security": {
         "status": "BLOCKED",
         "reason": "Protected browser closure and predecessor-storage reconciliation require independently verified lifecycle adapters"
+      }
+    },
+    "RR-17": {
+      "ui": {
+        "status": "IMPLEMENTED",
+        "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","orbit-browser"],
+        "scope": "Local Orbit hero browser behavior, responsive viewport checks, native controls and fallback. Physical device performance and complete product accessibility require separate evidence."
       }
     }
   }

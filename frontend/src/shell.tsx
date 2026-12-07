@@ -1,8 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router';
 import styles from './shell.module.css';
 
 const Arrow = () => <span aria-hidden="true">↗</span>;
+const ComparisonLens = lazy(() => import('./scene/comparison-lens'));
+
+class LensBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? <span hidden data-lens-load-failed/> : this.props.children; }
+}
+
 export function Shell() {
   const location = useLocation();
   const main = useRef<HTMLElement>(null);
@@ -49,6 +57,10 @@ export function EvidencePlayground() {
   const [step, setStep] = useState<Step>('sources');
   const [angle, setAngle] = useState(0);
   const [spread, setSpread] = useState(false);
+  const lensRef = useRef<HTMLDivElement>(null);
+  const sceneRef = useRef<HTMLDivElement>(null);
+  const [loadLens, setLoadLens] = useState(false);
+  const [visible, setVisible] = useState(false);
   const [paused, setPaused] = useState(() => {
     try { return localStorage.getItem('rr.motion.paused') === 'true'; }
     catch { return false; }
@@ -60,6 +72,38 @@ export function EvidencePlayground() {
     update(); media.addEventListener('change', update);
     return () => media.removeEventListener('change', update);
   }, []);
+  useEffect(() => {
+    const lens = lensRef.current;
+    if (!lens || typeof WebGL2RenderingContext === 'undefined') return;
+    if (!('IntersectionObserver' in window)) {
+      setLoadLens(true);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      setLoadLens(true);
+      observer.disconnect();
+    }, { rootMargin: '160px' });
+    observer.observe(lens);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    let inView = !('IntersectionObserver' in window);
+    const sync = () => setVisible(inView && !document.hidden);
+    const observer = 'IntersectionObserver' in window ? new IntersectionObserver(([entry]) => {
+      inView = entry.isIntersecting;
+      sync();
+    }) : undefined;
+    observer?.observe(scene);
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, []);
   const playing = !paused && !reduced;
   const toggleMotion = () => {
     const next = !paused;
@@ -69,17 +113,21 @@ export function EvidencePlayground() {
   };
   return <section className={styles.playground} aria-labelledby="playground-title" data-playing={playing} data-spread={spread}>
     <h2 id="playground-title" className={styles.visuallyHidden}>Explore the synthetic evidence story</h2>
-    <div className={styles.scene}>
+    <div className={styles.scene} ref={sceneRef} data-visible={visible}>
       <div className={styles.sceneGlow} aria-hidden="true"/>
       <div className={`${styles.artCard} ${styles.providerArt}`} aria-hidden="true"><p>01 / PROVIDER EVIDENCE</p><div className={styles.paymentTile}><span>PAYMENT INTENT</span><strong>pi_demo</strong><span>SAVED · SANDBOX</span><i/></div><h3>The payment story.</h3><p>A saved provider projection</p><span className={styles.miniLink}>pi_demo ↔ ch_demo</span></div>
-      <div className={styles.lensGroup} aria-hidden="true"><div className={styles.ring} data-angle={angle % 180}/><div className={styles.lensCenter}><span>⇄</span><p>Comparison lens</p><small>Another perspective</small></div></div>
+      <div className={styles.lensGroup} ref={lensRef} aria-hidden="true">
+        {loadLens && <LensBoundary><Suspense fallback={null}><ComparisonLens angle={angle} playing={playing}/></Suspense></LensBoundary>}
+        <div className={styles.ring} data-angle={angle % 180}/>
+        <div className={styles.lensCenter}><span>⇄</span><p>Comparison lens</p><small>Another perspective</small></div>
+      </div>
       <div className={`${styles.artCard} ${styles.applicationArt}`} aria-hidden="true"><p>02 / APPLICATION EVIDENCE</p><div className={styles.receipt}><span>ORDER EXPECTATION</span><strong>order_demo</strong><hr/><b>1000</b><span>USD minor units</span><hr/><span>awaiting_payment</span></div><h3>The order story.</h3><p>An independent expectation</p></div>
       <div className={styles.chargeToken} aria-hidden="true"><span>↔</span><div><small>EXPLICIT CHARGE LINK</small><p>ch_demo ↔ pi_demo</p></div></div>
       <div className={styles.satellites} aria-hidden="true"><span><i>01 / STATE</i>Review context</span><span><i>02 / CURRENCY</i>USD ↔ USD</span><span><i>03 / AMOUNT</i>1000 ↔ 1000</span></div>
     </div>
     <p className={styles.syntheticLabel}>A fixed synthetic story · no live payments · no analysis has run</p>
     <div className={styles.playControls}><div role="group" aria-label="Example perspective">{(['sources','compare','trace'] as Step[]).map((s,i) => <button key={s} aria-pressed={step===s} onClick={() => setStep(s)}><span>0{i+1}</span> {s[0].toUpperCase()+s.slice(1)}</button>)}</div>
-      <div className={styles.sceneControls}><button onClick={() => setSpread(s=>!s)} aria-pressed={spread}>◇ {spread?'Gather':'Spread'} evidence</button><button onClick={() => setAngle(a=>a+45)}>↻ Turn lens</button><button onClick={() => {setAngle(0);setSpread(false);setStep('sources');setSource('provider');}}>Reset</button><button onClick={toggleMotion} disabled={reduced}>{reduced?'Reduced motion':paused?'Resume motion':'Pause motion'}</button></div>
+      <div className={styles.sceneControls}><button onClick={() => setSpread(s=>!s)} aria-pressed={spread}>◇ {spread?'Gather':'Spread'} evidence</button><button onClick={() => setAngle(a=>(a+45)%360)}>↻ Turn lens</button><button onClick={() => {setAngle(0);setSpread(false);setStep('sources');setSource('provider');}}>Reset</button><button onClick={toggleMotion} disabled={reduced}>{reduced?'Reduced motion':paused?'Resume motion':'Pause motion'}</button></div>
     </div>
     <div className={styles.readout}><div className={styles.readoutIntro}><p className={styles.eyebrow}>{step} / synthetic illustration</p><h2>{descriptions[step].title}</h2><p>{descriptions[step].text}</p></div>
       <div className={styles.sourceDetails}><div role="group" aria-label="Inspect a saved source"><button aria-pressed={source==='provider'} onClick={()=>setSource('provider')}>Provider source</button><button aria-pressed={source==='application'} onClick={()=>setSource('application')}>Application source</button></div>
