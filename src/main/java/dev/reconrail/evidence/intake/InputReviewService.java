@@ -10,6 +10,7 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service @Profile("auth")
@@ -22,11 +23,21 @@ public final class InputReviewService {
     record Page<T>(List<T> items,@JsonInclude(JsonInclude.Include.NON_NULL)String nextCursor) {}
     public record RecordView(Map<String,Object> record,Map<String,Object> source) {}
     private final JdbcTemplate jdbc;private final TransactionTemplate transaction;private final InputCursor cursors;
-    InputReviewService(@Qualifier("accessJdbc")JdbcTemplate jdbc,@Qualifier("accessTransactions")PlatformTransactionManager manager,java.time.Clock clock){this.jdbc=jdbc;transaction=new TransactionTemplate(manager);transaction.setTimeout(5);cursors=new InputCursor(clock);}
+    InputReviewService(@Qualifier("accessJdbc") JdbcTemplate jdbc,
+                       @Qualifier("accessTransactions") PlatformTransactionManager manager, java.time.Clock clock) {
+        this.jdbc = jdbc;
+        transaction = new TransactionTemplate(manager);
+        // Standalone review reads share a snapshot with their authority check. Finding detail joins
+        // its caller's already locked transaction. The response gate still checks fresh authority.
+        transaction.setReadOnly(true);
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        transaction.setTimeout(5);
+        cursors = new InputCursor(clock);
+    }
     Page<InputView> list(AppPrincipal p,UUID caseId,int pageSize,String cursor){size(pageSize);Long position=cursor==null?null:cursors.inputPosition(cursor,p,caseId,pageSize);return transaction.execute(s->{guard(p,caseId);List<Object> args=new ArrayList<>(List.of(p.workspaceId(),caseId));String after="";if(position!=null){after=" AND v.ordinal<?";args.add(position);}args.add(pageSize+1);List<InputView> values=jdbc.query(descriptorSql(after+" ORDER BY v.ordinal DESC LIMIT ?"),(rs,n)->descriptor(rs),args.toArray());boolean more=values.size()>pageSize;if(more)values=new ArrayList<>(values.subList(0,pageSize));String next=more?cursors.inputs(p,caseId,pageSize,Long.parseLong(values.getLast().ordinal())):null;return new Page<>(List.copyOf(values),next);});}
     InputView detail(AppPrincipal p,UUID caseId,UUID inputId){return transaction.execute(s->{guard(p,caseId);var rows=jdbc.query(descriptorSql(" AND v.input_version_id=?"),(rs,n)->descriptor(rs),p.workspaceId(),caseId,inputId);if(rows.size()!=1)throw IntakeProblem.notFound();return rows.getFirst();});}
     Page<RecordView> records(AppPrincipal p,UUID caseId,UUID inputId,int pageSize,String cursor){size(pageSize);InputCursor.RecordPosition position=cursor==null?null:cursors.recordPosition(cursor,p,caseId,inputId,pageSize);return transaction.execute(s->{guard(p,caseId);requireInput(p.workspaceId(),caseId,inputId);List<Object> args=new ArrayList<>();for(int i=0;i<3;i++)args.addAll(List.of(p.workspaceId(),caseId,inputId));String after="";if(position!=null){after=" WHERE (kind_order,source_ordinal,record_id)>(?,?,?)";args.add(position.kind());args.add(position.ordinal());args.add(position.id());}args.add(pageSize+1);String sql="SELECT * FROM ("+recordUnion()+") records"+after+" ORDER BY kind_order,source_ordinal,record_id LIMIT ?";List<Row> rows=jdbc.query(sql,(rs,n)->new Row(rs.getInt("kind_order"),rs.getLong("source_ordinal"),rs.getString("record_id"),rs.getString("artifact_role"),StrictJson.object(StrictJson.parse(rs.getString("payload").getBytes(java.nio.charset.StandardCharsets.UTF_8)))),args.toArray());boolean more=rows.size()>pageSize;if(more)rows=new ArrayList<>(rows.subList(0,pageSize));List<RecordView> items=new ArrayList<>();for(Row row:rows)items.add(view(row));String next=more?cursors.records(p,caseId,inputId,pageSize,new InputCursor.RecordPosition(rows.getLast().kind(),rows.getLast().ordinal(),rows.getLast().id())):null;return new Page<>(List.copyOf(items),next);});}
-    private void guard(AppPrincipal p,UUID caseId){limits();scope(p.workspaceId());var rows=jdbc.queryForList("SELECT c.case_id FROM rr.case_record c JOIN rr.workspace w ON w.workspace_id=c.workspace_id JOIN rr.account a ON a.account_id=w.account_id WHERE c.workspace_id=? AND c.case_id=? AND c.state IN ('ACTIVE','ARCHIVED') AND a.account_id=? AND a.generation=? AND a.state='ACTIVE' FOR SHARE OF c,a",p.workspaceId(),caseId,p.accountId(),p.generation());if(rows.size()!=1)throw IntakeProblem.notFound();}
+    private void guard(AppPrincipal p,UUID caseId){limits();scope(p.workspaceId());var rows=jdbc.queryForList("SELECT c.case_id FROM rr.case_record c JOIN rr.workspace w ON w.workspace_id=c.workspace_id JOIN rr.account a ON a.account_id=w.account_id WHERE c.workspace_id=? AND c.case_id=? AND c.state IN ('ACTIVE','ARCHIVED') AND a.account_id=? AND a.generation=? AND a.state='ACTIVE'",p.workspaceId(),caseId,p.accountId(),p.generation());if(rows.size()!=1)throw IntakeProblem.notFound();}
     private void requireInput(UUID workspace,UUID caseId,UUID input){if(jdbc.queryForObject("SELECT count(*) FROM rr.input_version WHERE workspace_id=? AND case_id=? AND input_version_id=?",Integer.class,workspace,caseId,input)!=1)throw IntakeProblem.notFound();}
 
     /** Resolve only the normalized records referenced by one published finding. */

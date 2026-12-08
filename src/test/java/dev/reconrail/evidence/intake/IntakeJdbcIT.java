@@ -66,6 +66,26 @@ class IntakeJdbcIT {
         }
     }
 
+    @Test void acceptedInputReviewDoesNotWaitOnTheValidationAccountLock() throws Exception {
+        scheduler.start();
+        var intake = await(submit("rr18_review_lock_0001", provider(), application()).view().id());
+        UUID input = UUID.fromString(intake.inputVersionId());
+        var review = new InputReviewService(jdbc, controlTx, clock);
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            new TransactionTemplate(controlTx).executeWithoutResult(status -> {
+                jdbc.queryForObject("SELECT account_id FROM rr.account WHERE account_id=? FOR UPDATE", UUID.class, account);
+                var read = executor.submit(() -> {
+                    assertEquals(intake.counts().orders(), Long.parseLong(review.detail(principal, caseId, input).counts().orders()));
+                    assertEquals(intake.inputVersionId(), review.list(principal, caseId, 1, null).items().getFirst().id());
+                    assertEquals(3, review.records(principal, caseId, input, 3, null).items().size());
+                });
+                assertDoesNotThrow(() -> read.get(5, TimeUnit.SECONDS));
+            });
+        }
+        jdbc.update("UPDATE rr.account SET generation=2 WHERE account_id=?", account);
+        assertEquals("not_found", assertThrows(IntakeProblem.class, () -> review.detail(principal, caseId, input)).code());
+    }
+
     @Test void immutableReviewPagesPreserveExactPresenceMoneyAndSourcePositions()throws Exception{
         scheduler.start();var accepted=await(submit("rr10_exact_review_0001",providerExact(),applicationAmbiguous()).view().id());var review=new InputReviewService(jdbc,controlTx,clock);
         var inputs=review.list(principal,caseId,1,null);assertEquals(1,inputs.items().size());assertNull(inputs.nextCursor());var input=inputs.items().getFirst();assertEquals(accepted.inputVersionId(),input.id());assertEquals("stripe-card-order-normalizer-v1",input.versions().normalizerVersion());assertEquals(new InputReviewService.Counts("1","0","2"),input.counts());assertEquals(64,input.digests().provider().length());assertEquals(64,input.digests().application().length());assertEquals(input,review.detail(principal,caseId,UUID.fromString(input.id())));

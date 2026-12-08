@@ -55,6 +55,62 @@ class RunJdbcIT {
         RunWork wb=new RunWork(1,b.workspaceId(),b.caseId(),UUID.fromString(second.view().id()),1,1),wc=new RunWork(1,c.workspaceId(),c.caseId(),UUID.fromString(third.view().id()),1,1);var pool=Executors.newFixedThreadPool(2);Future<?> fb=pool.submit(()->runWorker.execute(wb)),fc=pool.submit(()->runWorker.execute(wc));assertTrue(entered.await(10,TimeUnit.SECONDS));assertEquals(2,runWorker.activePhysical());assertThrows(RunWorker.RunBusy.class,()->runWorker.execute(wb));assertEquals(3,owner.queryForObject("SELECT count(*) FROM rr.run_attempt WHERE run_id IN (?,?,?)",Integer.class,UUID.fromString(first.view().id()),UUID.fromString(second.view().id()),UUID.fromString(third.view().id())));release.countDown();assertThrows(ExecutionException.class,()->fb.get(10,TimeUnit.SECONDS));assertThrows(ExecutionException.class,()->fc.get(10,TimeUnit.SECONDS));pool.shutdownNow();assertEquals(0,runWorker.activePhysical());assertEquals(0,owner.queryForObject("SELECT count(*) FROM rr.case_execution_slot WHERE owner_run_id IS NOT NULL",Integer.class));assertEquals(0,owner.queryForObject("SELECT nonterminal_runs FROM rr.service_admission WHERE singleton=1",Integer.class));assertEquals(0L,owner.queryForObject("SELECT sum(reserved_bytes) FROM rr.workspace",Long.class));assertEquals(3,owner.queryForObject("SELECT count(*) FROM rr.analysis_run WHERE run_id IN (?,?,?) AND operational_phase='FAILED' AND terminal_at IS NOT NULL",Integer.class,UUID.fromString(first.view().id()),UUID.fromString(second.view().id()),UUID.fromString(third.view().id())));owner.update("DELETE FROM rr_internal.scheduled_tasks WHERE task_name='rr-analysis-run-v1'");
     }
 
+    @Test void privateOutputCanProgressWhileServiceAdmissionIsLocked() throws Exception {
+        Fixture fixture = seed(20);
+        Task<RunWork> task = Tasks.oneTime("rr-analysis-run-v1", RunWork.class).execute((instance, context) -> {});
+        SchedulerClient client = SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(controlSource), task)
+            .tableName("rr_internal.scheduled_tasks").serializer(new WorkSerializer()).build();
+        var manager = new DataSourceTransactionManager(workerSource);
+        var service = new RunService(control, new DataSourceTransactionManager(controlSource), CLOCK,
+            new RunSchedulerProducer(client, task), lifecycle);
+        UUID run = UUID.fromString(service.start(fixture.principal(), fixture.caseId(),
+            "rr18_scoped_output_0001", request(fixture)).view().id());
+        var claimed = new CountDownLatch(1);
+        var permitWrites = new CountDownLatch(1);
+        var batchSaved = new CountDownLatch(1);
+        var permitPublish = new CountDownLatch(1);
+        var result = new ResultExecutor(worker, manager, CLOCK, lifecycle, phase -> {
+            if ("batch".equals(phase)) {
+                batchSaved.countDown();
+                awaitLatch(permitPublish);
+            }
+        });
+        var runWorker = new RunWorker(worker, manager, CLOCK, runtime, claim -> {
+            claimed.countDown();
+            awaitLatch(permitWrites);
+            result.execute(claim);
+        }, lifecycle);
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var finished = executor.submit(() -> runWorker.execute(new RunWork(1, fixture.workspaceId(), fixture.caseId(), run, 1, 1)));
+            try {
+                awaitLatch(claimed);
+                new TransactionTemplate(new DataSourceTransactionManager(ownerSource)).executeWithoutResult(status -> {
+                    owner.queryForObject("SELECT singleton FROM rr.service_admission WHERE singleton=1 FOR UPDATE", Integer.class);
+                    permitWrites.countDown();
+                    awaitLatch(batchSaved);
+                    assertEquals(Boolean.FALSE, owner.queryForObject("SELECT sealed FROM rr.output_manifest WHERE run_id=?", Boolean.class, run));
+                    assertEquals(0, owner.queryForObject("SELECT count(*) FROM rr.publication WHERE run_id=?", Integer.class, run));
+                });
+            } finally {
+                permitWrites.countDown();
+                permitPublish.countDown();
+            }
+            finished.get(10, TimeUnit.SECONDS);
+            assertEquals("PUBLISHED", owner.queryForObject("SELECT operational_phase FROM rr.analysis_run WHERE run_id=?", String.class, run));
+        } finally {
+            owner.update("DELETE FROM rr_internal.scheduled_tasks WHERE task_name='rr-analysis-run-v1'");
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(5, TimeUnit.SECONDS), "The other transaction did not reach the expected boundary");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
     @Test void publishesOnlyACompleteCurrentSealedAttemptAndChargesExactBytes(){
         Fixture f=seed(10);Task<RunWork> task=Tasks.oneTime("rr-analysis-run-v1",RunWork.class).execute((instance,context)->{});SchedulerClient client=SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(controlSource),task).tableName("rr_internal.scheduled_tasks").serializer(new WorkSerializer()).build();RunService service=new RunService(control,new DataSourceTransactionManager(controlSource),CLOCK,new RunSchedulerProducer(client,task),lifecycle);var created=service.start(f.principal(),f.caseId(),"run_command_key_result_01",request(f));UUID runId=UUID.fromString(created.view().id());ResultExecutor results=new ResultExecutor(worker,new DataSourceTransactionManager(workerSource),CLOCK,lifecycle);RunWorker runWorker=new RunWorker(worker,new DataSourceTransactionManager(workerSource),CLOCK,runtime,results,lifecycle);runWorker.execute(new RunWork(1,f.workspaceId(),f.caseId(),runId,1,1));
         assertEquals("PUBLISHED",owner.queryForObject("SELECT operational_phase FROM rr.analysis_run WHERE run_id=?",String.class,runId));assertEquals(1,owner.queryForObject("SELECT count(*) FROM rr.publication WHERE run_id=?",Integer.class,runId));assertTrue(owner.queryForObject("SELECT sealed FROM rr.output_manifest WHERE run_id=?",Boolean.class,runId));long manifestBytes=owner.queryForObject("SELECT encoded_bytes FROM rr.output_manifest WHERE run_id=?",Long.class,runId);assertEquals(manifestBytes,owner.queryForObject("SELECT charged_bytes FROM rr.quota_allocation WHERE resource_id=?",Long.class,runId));assertEquals(0L,owner.queryForObject("SELECT reserved_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,f.workspaceId()));assertEquals(manifestBytes,owner.queryForObject("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,f.workspaceId()));assertEquals(0,owner.queryForObject("SELECT nonterminal_runs FROM rr.service_admission WHERE singleton=1",Integer.class));assertThrows(Exception.class,()->owner.update("DELETE FROM rr.finding WHERE run_id=?",runId));owner.update("DELETE FROM rr_internal.scheduled_tasks WHERE task_name='rr-analysis-run-v1'");
