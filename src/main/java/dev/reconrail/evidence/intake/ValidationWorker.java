@@ -22,8 +22,13 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 @Profile("auth")
 final class ValidationWorker {
+    private static final int INSERT_BATCH_SIZE = 128;
     private record Receipt(UUID handle,String state,long bytes,byte[] providerDigest,byte[] applicationDigest,Map<String,Object> providerNamespace,Map<String,Object> applicationNamespace) {}
     private record Accepted(UUID inputId,long charge) {}
+    private record PreparedInput(UUID id, Map<String,Object> providerNamespace, Map<String,Object> applicationNamespace,
+                                 Map<String,Object> context, byte[] contextDigest, String contextJson,
+                                 List<Object[]> payments, List<Object[]> charges, List<Object[]> orders,
+                                 long artifactAndRecordCharge) {}
     private final JdbcTemplate jdbc;private final TransactionTemplate transaction;private final Clock clock;private final StagingStore staging;
     private final IoGate gate;
     private final JdbcAuthorityProbe authority;
@@ -55,7 +60,8 @@ final class ValidationWorker {
         try{pair=EvidencePair.validate(provider,application,receipt.providerNamespace(),receipt.applicationNamespace());}
         catch(EvidenceException invalid){reject(scope,work,receipt,"INVALID_EVIDENCE");return;}
         long elapsed=Math.max(0,(System.nanoTime()-started)/1_000_000L);
-        Accepted accepted=gate.transaction(scope,()->transaction.execute(s->accept(work,receipt,pair,provider,application,elapsed)));
+        PreparedInput prepared = prepare(work, pair, provider, application);
+        Accepted accepted=gate.transaction(scope,()->transaction.execute(s->accept(work,pair,prepared,provider,application,elapsed)));
         if(accepted.inputId()==null)cleanupTerminal(scope,work,receipt);else cleanupAccepted(scope,work,receipt);
     }
 
@@ -82,21 +88,74 @@ final class ValidationWorker {
         if(rows.size()!=1)return null;Receipt receipt=rows.getFirst();if("ACCEPTED".equals(receipt.state())||(!Set.of("VALIDATION_PENDING","VALIDATING","VALIDATED","REJECTED","LOST").contains(receipt.state())))return null;if("VALIDATION_PENDING".equals(receipt.state()))jdbc.update("UPDATE rr.intake SET state='VALIDATING',updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=?",Timestamp.from(now()),work.workspaceId(),work.caseId(),work.intakeId());return receipt;
     }
 
-    private Accepted accept(IntakeWork work,Receipt receipt,EvidencePair.Pair pair,byte[] provider,byte[] application,long elapsed){
+    private PreparedInput prepare(IntakeWork work, EvidencePair.Pair pair, byte[] provider, byte[] application) {
+        UUID input = UUID.randomUUID();
+        // The codec charges timestamps at a fixed width. PostgreSQL still sets the persisted row times.
+        String created = instant(now());
+        var p = pair.provider().envelope();
+        var a = pair.application().envelope();
+        var context = capture(p, a);
+        var providerRecords = (List<?>) p.get("records");
+        var applicationRecords = (List<?>) a.get("records");
+        long charge = AccountingCodec.encode("rr.artifact",
+            artifact(work,input,"provider",provider,pair.provider().sha256(),providerRecords.size(),created)).totalBytes();
+        charge = Math.addExact(charge, AccountingCodec.encode("rr.artifact",
+            artifact(work,input,"application",application,pair.application().sha256(),applicationRecords.size(),created)).totalBytes());
+        List<Object[]> payments = new ArrayList<>(), charges = new ArrayList<>(), orders = new ArrayList<>();
+        int ordinal = 0;
+        for (Object value : providerRecords) {
+            ordinal++;
+            var source = StrictJson.object(value);
+            if ("payment_intent".equals(source.get("kind"))) {
+                var row = payment(work,input,source,ordinal,created);
+                charge = Math.addExact(charge, AccountingCodec.encode("rr.provider_payment",row).totalBytes());
+                payments.add(paymentArgs(row));
+            } else {
+                var row = charge(work,input,source,ordinal,created);
+                charge = Math.addExact(charge, AccountingCodec.encode("rr.provider_charge",row).totalBytes());
+                charges.add(chargeArgs(row));
+            }
+        }
+        ordinal = 0;
+        for (Object value : applicationRecords) {
+            var row = order(work,input,StrictJson.object(value),++ordinal,created);
+            charge = Math.addExact(charge, AccountingCodec.encode("rr.application_order",row).totalBytes());
+            orders.add(orderArgs(row));
+        }
+        return new PreparedInput(input, StrictJson.object(p.get("providerNamespace")),
+            StrictJson.object(a.get("appNamespace")), context, sha(CanonicalCodec.encode("rr.review.v1","CaptureContext",context)),
+            AccountingCodec.json(context), payments, charges, orders, charge);
+    }
+
+    private Accepted accept(IntakeWork work, EvidencePair.Pair pair, PreparedInput prepared, byte[] provider, byte[] application, long elapsed) {
         limits();scope(work.workspaceId());
         var gate=jdbc.queryForList("SELECT i.state FROM rr.intake i JOIN rr.case_record c ON c.workspace_id=i.workspace_id AND c.case_id=i.case_id JOIN rr.workspace w ON w.workspace_id=i.workspace_id JOIN rr.account a ON a.account_id=w.account_id WHERE i.workspace_id=? AND i.case_id=? AND i.intake_id=? AND i.state='VALIDATING' AND i.receipt_account_generation=? AND i.receipt_case_generation=? AND a.generation=? AND a.state='ACTIVE' AND c.generation=? AND c.state='ACTIVE' FOR UPDATE OF i,c,a",work.workspaceId(),work.caseId(),work.intakeId(),work.accountGeneration(),work.caseGeneration(),work.accountGeneration(),work.caseGeneration());if(gate.size()!=1)throw new IllegalStateException("INTAKE_AUTHORITY_CHANGED");
-        var workspace=jdbc.queryForMap("SELECT used_bytes,reserved_bytes FROM rr.workspace WHERE workspace_id=? FOR UPDATE",work.workspaceId());Instant created=now();String createdText=instant(created),xid=jdbc.queryForObject("SELECT pg_current_xact_id()::text",String.class);UUID input=UUID.randomUUID();long ordinal=jdbc.queryForObject("SELECT coalesce(max(ordinal),0)+1 FROM rr.input_version WHERE workspace_id=? AND case_id=?",Long.class,work.workspaceId(),work.caseId());
-        Map<String,Object> p=pair.provider().envelope(),a=pair.application().envelope();Map<String,Object> pn=StrictJson.object(p.get("providerNamespace")),an=StrictJson.object(p.get("appNamespace"));Map<String,Object> context=capture(p,a);byte[] contextDigest=sha(CanonicalCodec.encode("rr.review.v1","CaptureContext",context));
-        List<Map<String,Object>> paymentRows=new ArrayList<>(),chargeRows=new ArrayList<>(),orderRows=new ArrayList<>();int ordinalSource=0;
-        for(Object value:(List<?>)p.get("records")){ordinalSource++;Map<String,Object> row=StrictJson.object(value);if("payment_intent".equals(row.get("kind")))paymentRows.add(payment(work,input,row,ordinalSource,createdText));else chargeRows.add(charge(work,input,row,ordinalSource,createdText));}
-        ordinalSource=0;for(Object value:(List<?>)a.get("records")){ordinalSource++;orderRows.add(order(work,input,StrictJson.object(value),ordinalSource,createdText));}
+        var workspace=jdbc.queryForMap("SELECT used_bytes,reserved_bytes FROM rr.workspace WHERE workspace_id=? FOR UPDATE",work.workspaceId());
+        Instant created=now();String createdText=instant(created),xid=jdbc.queryForObject("SELECT pg_current_xact_id()::text",String.class);
+        UUID input=prepared.id();
+        long ordinal=jdbc.queryForObject("SELECT coalesce(max(ordinal),0)+1 FROM rr.input_version WHERE workspace_id=? AND case_id=?",Long.class,work.workspaceId(),work.caseId());
+        var pn=prepared.providerNamespace();var an=prepared.applicationNamespace();var context=prepared.context();byte[] contextDigest=prepared.contextDigest();
         Map<String,Object> inputRow=map("workspace_id",work.workspaceId().toString(),"case_id",work.caseId().toString(),"input_version_id",input.toString(),"ordinal",Long.toString(ordinal),"intake_id",work.intakeId().toString(),"normalizer_version","stripe-card-order-normalizer-v1","provider_account",pn.get("accountId"),"provider_sandbox",pn.get("sandboxId"),"app_system",an.get("systemId"),"app_environment",an.get("environmentId"),"context",context,"context_digest",contextDigest,"validation_system_ms",Long.toString(elapsed),"provider_role","provider","application_role","application","created_at",createdText,"accepted_transaction",xid);
-        Map<String,Object> providerArtifact=artifact(work,input,"provider",provider,pair.provider().sha256(),((List<?>)p.get("records")).size(),createdText),applicationArtifact=artifact(work,input,"application",application,pair.application().sha256(),((List<?>)a.get("records")).size(),createdText);
-        long charge=AccountingCodec.encode("rr.input_version",inputRow).totalBytes();charge=Math.addExact(charge,AccountingCodec.encode("rr.artifact",providerArtifact).totalBytes());charge=Math.addExact(charge,AccountingCodec.encode("rr.artifact",applicationArtifact).totalBytes());for(var row:paymentRows)charge=Math.addExact(charge,AccountingCodec.encode("rr.provider_payment",row).totalBytes());for(var row:chargeRows)charge=Math.addExact(charge,AccountingCodec.encode("rr.provider_charge",row).totalBytes());for(var row:orderRows)charge=Math.addExact(charge,AccountingCodec.encode("rr.application_order",row).totalBytes());
+        long charge=Math.addExact(AccountingCodec.encode("rr.input_version",inputRow).totalBytes(),prepared.artifactAndRecordCharge());
         long used=((Number)workspace.get("used_bytes")).longValue(),reserved=((Number)workspace.get("reserved_bytes")).longValue();if(charge>524_288_000L-used-reserved){jdbc.update("UPDATE rr.intake SET state='REJECTED',last_error_code='QUOTA_EXCEEDED',updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=?",Timestamp.from(created),work.workspaceId(),work.caseId(),work.intakeId());return new Accepted(null,0);}
-        jdbc.update("INSERT INTO rr.input_version(workspace_id,case_id,input_version_id,ordinal,intake_id,normalizer_version,provider_account,provider_sandbox,app_system,app_environment,context,context_digest,validation_system_ms) VALUES(?,?,?,?,?,'stripe-card-order-normalizer-v1',?,?,?,?,?::jsonb,?,?)",work.workspaceId(),work.caseId(),input,ordinal,work.intakeId(),pn.get("accountId"),pn.get("sandboxId"),an.get("systemId"),an.get("environmentId"),AccountingCodec.json(context),contextDigest,elapsed);
-        insertArtifact(work,input,"provider",provider,pair.provider().sha256(),((List<?>)p.get("records")).size());insertArtifact(work,input,"application",application,pair.application().sha256(),((List<?>)a.get("records")).size());
-        for(var row:paymentRows)insertPayment(row);for(var row:chargeRows)insertCharge(row);for(var row:orderRows)insertOrder(row);
+        jdbc.update("INSERT INTO rr.input_version(workspace_id,case_id,input_version_id,ordinal,intake_id,normalizer_version,provider_account,provider_sandbox,app_system,app_environment,context,context_digest,validation_system_ms) VALUES(?,?,?,?,?,'stripe-card-order-normalizer-v1',?,?,?,?,?::jsonb,?,?)",work.workspaceId(),work.caseId(),input,ordinal,work.intakeId(),pn.get("accountId"),pn.get("sandboxId"),an.get("systemId"),an.get("environmentId"),prepared.contextJson(),contextDigest,elapsed);
+        insertArtifact(work,input,"provider",provider,pair.provider().sha256(),prepared.payments().size()+prepared.charges().size());
+        insertArtifact(work,input,"application",application,pair.application().sha256(),prepared.orders().size());
+        insertRows("""
+            INSERT INTO rr.provider_payment(workspace_id,case_id,input_version_id,payment_id,source_ordinal,status,
+                capture_method,amount,amount_received,amount_capturable,currency,latest_charge_id,
+                observed_start,observed_end,clock_error_us,presence) VALUES
+            """, prepared.payments());
+        insertRows("""
+            INSERT INTO rr.provider_charge(workspace_id,case_id,input_version_id,charge_id,source_ordinal,payment_intent_id,
+                status,paid,captured,disputed,amount,amount_captured,amount_refunded,currency,actual_method_type,
+                observed_start,observed_end,clock_error_us,presence) VALUES
+            """, prepared.charges());
+        insertRows("""
+            INSERT INTO rr.application_order(workspace_id,case_id,input_version_id,order_id,source_ordinal,payment_reference,
+                payment_state,raw_payment_state,expected_amount,expected_currency,expectation_revision,
+                observed_start,observed_end,clock_error_us,presence) VALUES
+            """, prepared.orders());
         jdbc.update("INSERT INTO rr.quota_allocation(workspace_id,case_id,allocation_id,resource_kind,resource_id,codec_version,state,reserved_bytes,charged_bytes,created_at,updated_at,row_version) VALUES(?,?,?,'INPUT_VERSION',?,'AccountingCodecV1','CHARGED',0,?,?,?,1)",work.workspaceId(),work.caseId(),UUID.randomUUID(),input,charge,Timestamp.from(created),Timestamp.from(created));
         if(jdbc.update("UPDATE rr.workspace SET used_bytes=used_bytes+?,updated_at=?,row_version=row_version+1 WHERE workspace_id=?",charge,Timestamp.from(created),work.workspaceId())!=1)throw new IllegalStateException("WORKSPACE_UPDATE_FAILED");
         if(jdbc.update("UPDATE rr.intake SET state='VALIDATED',last_error_code=NULL,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=? AND state='VALIDATING'",Timestamp.from(created),work.workspaceId(),work.caseId(),work.intakeId())!=1)throw new IllegalStateException("INTAKE_STATE_CHANGED");
@@ -172,9 +231,27 @@ final class ValidationWorker {
     }
 
     private void insertArtifact(IntakeWork w,UUID input,String role,byte[] raw,String digest,int records){jdbc.update("INSERT INTO rr.artifact(workspace_id,case_id,input_version_id,role,raw_bytes,sha256,logical_records) VALUES(?,?,?,?,?,?,?)",w.workspaceId(),w.caseId(),input,role,raw,HexFormat.of().parseHex(digest),records);}
-    private void insertPayment(Map<String,Object> r){jdbc.update("INSERT INTO rr.provider_payment(workspace_id,case_id,input_version_id,payment_id,source_ordinal,status,capture_method,amount,amount_received,amount_capturable,currency,latest_charge_id,observed_start,observed_end,clock_error_us,presence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb)",uuid(r,"workspace_id"),uuid(r,"case_id"),uuid(r,"input_version_id"),r.get("payment_id"),number(r,"source_ordinal"),r.get("status"),r.get("capture_method"),decimal(r,"amount"),decimal(r,"amount_received"),decimal(r,"amount_capturable"),r.get("currency"),r.get("latest_charge_id"),timestamp(r,"observed_start"),timestamp(r,"observed_end"),nullableLong(r,"clock_error_us"),AccountingCodec.json(r.get("presence")));}
-    private void insertCharge(Map<String,Object> r){jdbc.update("INSERT INTO rr.provider_charge(workspace_id,case_id,input_version_id,charge_id,source_ordinal,payment_intent_id,status,paid,captured,disputed,amount,amount_captured,amount_refunded,currency,actual_method_type,observed_start,observed_end,clock_error_us,presence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb)",uuid(r,"workspace_id"),uuid(r,"case_id"),uuid(r,"input_version_id"),r.get("charge_id"),number(r,"source_ordinal"),r.get("payment_intent_id"),r.get("status"),r.get("paid"),r.get("captured"),r.get("disputed"),decimal(r,"amount"),decimal(r,"amount_captured"),decimal(r,"amount_refunded"),r.get("currency"),r.get("actual_method_type"),timestamp(r,"observed_start"),timestamp(r,"observed_end"),nullableLong(r,"clock_error_us"),AccountingCodec.json(r.get("presence")));}
-    private void insertOrder(Map<String,Object> r){jdbc.update("INSERT INTO rr.application_order(workspace_id,case_id,input_version_id,order_id,source_ordinal,payment_reference,payment_state,raw_payment_state,expected_amount,expected_currency,expectation_revision,observed_start,observed_end,clock_error_us,presence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb)",uuid(r,"workspace_id"),uuid(r,"case_id"),uuid(r,"input_version_id"),r.get("order_id"),number(r,"source_ordinal"),r.get("payment_reference"),r.get("payment_state"),r.get("raw_payment_state"),decimal(r,"expected_amount"),r.get("expected_currency"),r.get("expectation_revision"),timestamp(r,"observed_start"),timestamp(r,"observed_end"),nullableLong(r,"clock_error_us"),AccountingCodec.json(r.get("presence")));}
+    private void insertRows(String sql, List<Object[]> rows) {
+        if (rows.isEmpty()) return;
+        int width = rows.getFirst().length;
+        // SQL contains only fixed column names and generated placeholders. All record fields stay bound.
+        String tuple = "(" + "?,".repeat(width - 1) + "?::jsonb)";
+        for (int first = 0; first < rows.size(); first += INSERT_BATCH_SIZE) {
+            int count = Math.min(INSERT_BATCH_SIZE, rows.size() - first);
+            var args = new Object[count * width];
+            for (int index = 0; index < count; index++) {
+                System.arraycopy(rows.get(first + index), 0, args, index * width, width);
+            }
+            String values = String.join(",", Collections.nCopies(count, tuple));
+            if (jdbc.update(sql + values, args) != count) {
+                throw new IllegalStateException("INTAKE_RECORD_COUNT_MISMATCH");
+            }
+        }
+    }
+
+    private static Object[] paymentArgs(Map<String,Object> r){return new Object[]{uuid(r,"workspace_id"),uuid(r,"case_id"),uuid(r,"input_version_id"),r.get("payment_id"),number(r,"source_ordinal"),r.get("status"),r.get("capture_method"),decimal(r,"amount"),decimal(r,"amount_received"),decimal(r,"amount_capturable"),r.get("currency"),r.get("latest_charge_id"),timestamp(r,"observed_start"),timestamp(r,"observed_end"),nullableLong(r,"clock_error_us"),AccountingCodec.json(r.get("presence"))};}
+    private static Object[] chargeArgs(Map<String,Object> r){return new Object[]{uuid(r,"workspace_id"),uuid(r,"case_id"),uuid(r,"input_version_id"),r.get("charge_id"),number(r,"source_ordinal"),r.get("payment_intent_id"),r.get("status"),r.get("paid"),r.get("captured"),r.get("disputed"),decimal(r,"amount"),decimal(r,"amount_captured"),decimal(r,"amount_refunded"),r.get("currency"),r.get("actual_method_type"),timestamp(r,"observed_start"),timestamp(r,"observed_end"),nullableLong(r,"clock_error_us"),AccountingCodec.json(r.get("presence"))};}
+    private static Object[] orderArgs(Map<String,Object> r){return new Object[]{uuid(r,"workspace_id"),uuid(r,"case_id"),uuid(r,"input_version_id"),r.get("order_id"),number(r,"source_ordinal"),r.get("payment_reference"),r.get("payment_state"),r.get("raw_payment_state"),decimal(r,"expected_amount"),r.get("expected_currency"),r.get("expectation_revision"),timestamp(r,"observed_start"),timestamp(r,"observed_end"),nullableLong(r,"clock_error_us"),AccountingCodec.json(r.get("presence"))};}
 
     private static Map<String,Object> capture(Map<String,Object> p,Map<String,Object> a){return map("captureId",p.get("captureId"),"providerCapturedAt",p.get("capturedAt"),"applicationCapturedAt",a.get("capturedAt"),"providerCoverage",p.get("coverage"),"applicationCoverage",a.get("coverage"),"providerSourceVersion",p.get("sourceVersion"),"applicationSourceVersion",a.get("sourceVersion"),"providerExporterVersion",p.get("exporterVersion"),"applicationExporterVersion",a.get("exporterVersion"));}
     private static Map<String,Object> artifact(IntakeWork w,UUID input,String role,byte[] raw,String digest,int records,String created){return map("workspace_id",w.workspaceId().toString(),"case_id",w.caseId().toString(),"input_version_id",input.toString(),"role",role,"raw_bytes",raw,"sha256",HexFormat.of().parseHex(digest),"logical_records",Integer.toString(records),"created_at",created);}

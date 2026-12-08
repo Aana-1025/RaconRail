@@ -22,7 +22,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 class IntakeJdbcIT {
     @TempDir Path stagingRoot;HikariDataSource control,worker,maintenance;JdbcTemplate jdbc;DataSourceTransactionManager controlTx,workerTx;StagingStore staging;Task<IntakeWork> task;Scheduler scheduler;IntakeService intakes;ValidationWorker validation;AppPrincipal principal;UUID account,workspace,caseId;java.time.Clock clock=java.time.Clock.systemUTC();
-    @BeforeEach void setup(){Assumptions.assumeTrue("1".equals(System.getenv("RR_INTAKE_TESTS")));control=pool("RR_TEST_JDBC_USER","RR_TEST_JDBC_PASSWORD",6);worker=pool("RR_TEST_WORKER_USER","RR_TEST_WORKER_PASSWORD",4);maintenance=pool("RR_TEST_MAINTENANCE_USER","RR_TEST_MAINTENANCE_PASSWORD",2);jdbc=new JdbcTemplate(control);controlTx=new DataSourceTransactionManager(control);workerTx=new DataSourceTransactionManager(worker);var gate=new dev.reconrail.lifecycle.IoGate();var authority=new dev.reconrail.lifecycle.JdbcAuthorityProbe(jdbc,controlTx);staging=new StagingStore(stagingRoot,0,gate,authority);validation=new ValidationWorker(new JdbcTemplate(worker),workerTx,clock,staging,gate);task=Tasks.oneTime("rr-validate-intake-v1",IntakeWork.class).onFailureRetryLater().onDeadExecutionRevive().execute((instance,context)->validation.execute(instance.getData()));var serializer=new ValidationTaskSerializer();scheduler=Scheduler.create(maintenance,task).threads(1).pollingInterval(Duration.ofMillis(100)).heartbeatInterval(Duration.ofSeconds(2)).tableName("rr_internal.scheduled_tasks").serializer(serializer).shutdownMaxWait(Duration.ofSeconds(5)).build();SchedulerClient client=SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(control),task).tableName("rr_internal.scheduled_tasks").serializer(serializer).build();intakes=new IntakeService(jdbc,controlTx,clock,staging,new IntakeSchedulerProducer(client,task),gate,authority);account=UUID.randomUUID();workspace=UUID.randomUUID();fixture();principal=new AppPrincipal(account,workspace,1,clock.instant(),clock.instant(),clock.instant());caseId=UUID.randomUUID();new org.springframework.transaction.support.TransactionTemplate(controlTx).executeWithoutResult(s->{scope();jdbc.update("INSERT INTO rr.case_record(workspace_id,case_id,state,generation,title,purpose_context,provider_namespace,app_namespace) VALUES(?,?,'ACTIVE',1,'Intake test','{}'::jsonb,?::jsonb,?::jsonb)",workspace,caseId,providerNamespace(),applicationNamespace());});}
+    private dev.reconrail.lifecycle.IoGate gate;
+    @BeforeEach void setup(){Assumptions.assumeTrue("1".equals(System.getenv("RR_INTAKE_TESTS")));control=pool("RR_TEST_JDBC_USER","RR_TEST_JDBC_PASSWORD",6);worker=pool("RR_TEST_WORKER_USER","RR_TEST_WORKER_PASSWORD",4);maintenance=pool("RR_TEST_MAINTENANCE_USER","RR_TEST_MAINTENANCE_PASSWORD",2);jdbc=new JdbcTemplate(control);controlTx=new DataSourceTransactionManager(control);workerTx=new DataSourceTransactionManager(worker);gate=new dev.reconrail.lifecycle.IoGate();var authority=new dev.reconrail.lifecycle.JdbcAuthorityProbe(jdbc,controlTx);staging=new StagingStore(stagingRoot,0,gate,authority);validation=new ValidationWorker(new JdbcTemplate(worker),workerTx,clock,staging,gate);task=Tasks.oneTime("rr-validate-intake-v1",IntakeWork.class).onFailureRetryLater().onDeadExecutionRevive().execute((instance,context)->validation.execute(instance.getData()));var serializer=new ValidationTaskSerializer();scheduler=Scheduler.create(maintenance,task).threads(1).pollingInterval(Duration.ofMillis(100)).heartbeatInterval(Duration.ofSeconds(2)).tableName("rr_internal.scheduled_tasks").serializer(serializer).shutdownMaxWait(Duration.ofSeconds(5)).build();SchedulerClient client=SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(control),task).tableName("rr_internal.scheduled_tasks").serializer(serializer).build();intakes=new IntakeService(jdbc,controlTx,clock,staging,new IntakeSchedulerProducer(client,task),gate,authority);account=UUID.randomUUID();workspace=UUID.randomUUID();fixture();principal=new AppPrincipal(account,workspace,1,clock.instant(),clock.instant(),clock.instant());caseId=UUID.randomUUID();new org.springframework.transaction.support.TransactionTemplate(controlTx).executeWithoutResult(s->{scope();jdbc.update("INSERT INTO rr.case_record(workspace_id,case_id,state,generation,title,purpose_context,provider_namespace,app_namespace) VALUES(?,?,'ACTIVE',1,'Intake test','{}'::jsonb,?::jsonb,?::jsonb)",workspace,caseId,providerNamespace(),applicationNamespace());});}
     @AfterEach void close() {
         if (scheduler != null) scheduler.stop();
         if (maintenance != null) new JdbcTemplate(maintenance).update("DELETE FROM rr_internal.scheduled_tasks");
@@ -44,6 +45,44 @@ class IntakeJdbcIT {
         assertEquals(2,scoped("SELECT count(*) FROM rr.artifact WHERE workspace_id=?",Integer.class,workspace));assertEquals(1,scoped("SELECT count(*) FROM rr.provider_payment WHERE workspace_id=?",Integer.class,workspace));assertEquals(1,scoped("SELECT count(*) FROM rr.provider_charge WHERE workspace_id=?",Integer.class,workspace));assertEquals(1,scoped("SELECT count(*) FROM rr.application_order WHERE workspace_id=?",Integer.class,workspace));assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM rr_internal.scheduled_tasks",Integer.class));assertEquals(0,jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1",Long.class));
         var replay=submit("rr09_valid_command_0001",provider,application);assertTrue(replay.replay());assertEquals(accepted.id(),replay.view().id());
     }
+    @Test void laterBatchFailureRollsBackWholePairAndAllowsExactRetry() {
+        String records = java.util.stream.IntStream.range(0, 129)
+            .mapToObj(index -> "{\"kind\":\"order\",\"id\":\"order_" + index + "\",\"observation\":{}}")
+            .collect(java.util.stream.Collectors.joining(",", "[", "]"));
+        byte[] app = root("application", "rr-app-export-v1", records).getBytes(StandardCharsets.UTF_8);
+        UUID intake = UUID.fromString(submit("rr18_batch_rollback_01", provider(), app).view().id());
+        var work = new IntakeWork(1, workspace, caseId, intake, 1, 1);
+        var faultingJdbc = new JdbcTemplate(worker) {
+            private int orderBatches;
+            @Override public int update(String sql, Object... params) {
+                int affected = super.update(sql, params);
+                if (sql.startsWith("INSERT INTO rr.application_order") && ++orderBatches == 2) {
+                    throw new IllegalStateException("fixture failure after second batch insert");
+                }
+                return affected;
+            }
+        };
+        var faultingWorker = new ValidationWorker(faultingJdbc, workerTx, clock, staging, gate);
+        assertEquals("fixture failure after second batch insert",
+            assertThrows(IllegalStateException.class, () -> faultingWorker.execute(work)).getMessage());
+        assertEquals("VALIDATING", intakes.detail(principal, caseId, intake).state());
+        for (String table : List.of("input_version", "artifact", "provider_payment", "provider_charge",
+                                    "application_order", "quota_allocation")) {
+            assertEquals(0, scoped("SELECT count(*) FROM rr." + table + " WHERE workspace_id=?", Integer.class, workspace));
+        }
+        assertEquals(0L, scoped("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?", Long.class, workspace));
+        assertEquals(1L, jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1", Long.class));
+
+        validation.execute(work);
+        var accepted = intakes.detail(principal, caseId, intake);
+        assertEquals("ACCEPTED", accepted.state());
+        assertEquals(new IntakeService.Counts(1, 1, 129), accepted.counts());
+        assertEquals(129, scoped("SELECT count(DISTINCT source_ordinal) FROM rr.application_order WHERE workspace_id=?", Integer.class, workspace));
+        assertEquals(scoped("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?", Long.class, workspace),
+            scoped("SELECT charged_bytes FROM rr.quota_allocation WHERE workspace_id=?", Long.class, workspace));
+        assertEquals(0L, jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1", Long.class));
+    }
+
     @Test void invalidWholePairRejectsWithoutAcceptedBytesAndPreservesCapacity()throws Exception{
         byte[] provider=provider(),invalid=application().clone();invalid[invalid.length-2]='x';scheduler.start();var receipt=submit("rr09_invalid_cmd_0001",provider,invalid);var rejected=await(receipt.view().id());assertEquals("REJECTED",rejected.state());assertNull(rejected.inputVersionId());awaitCleanup();assertEquals(0,scoped("SELECT count(*) FROM rr.artifact WHERE workspace_id=?",Integer.class,workspace));
     }
