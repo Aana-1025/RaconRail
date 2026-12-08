@@ -55,7 +55,8 @@ final class RunService {
         if(inserted==0)return replay(p,caseId,key,fingerprint);
         Map<String,Object> admission=one("SELECT queued_runs,nonterminal_runs FROM rr.service_admission WHERE singleton=1 FOR UPDATE");
         if(number(admission,"queued_runs")>=4||number(admission,"nonterminal_runs")>=6)throw RunProblem.capacity();
-        if(jdbc.queryForList("SELECT account_id FROM rr.account WHERE account_id=? AND generation=? AND state='ACTIVE' FOR UPDATE",p.accountId(),p.generation()).size()!=1)throw RunProblem.notFound();
+        // A concurrent command insert holds foreign-key KEY SHARE on the same account.
+        if(jdbc.queryForList("SELECT account_id FROM rr.account WHERE account_id=? AND generation=? AND state='ACTIVE' FOR NO KEY UPDATE",p.accountId(),p.generation()).size()!=1)throw RunProblem.notFound();
         Map<String,Object> workspace=one("SELECT used_bytes,reserved_bytes,nonterminal_runs FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE",p.workspaceId(),p.accountId());
         if(number(workspace,"nonterminal_runs")>=2)throw RunProblem.capacity();if(RESULT_RESERVATION>WORKSPACE_LIMIT-number(workspace,"used_bytes")-number(workspace,"reserved_bytes"))throw RunProblem.quota();
         var cases=jdbc.queryForList("SELECT generation FROM rr.case_record WHERE workspace_id=? AND case_id=? AND state='ACTIVE' FOR UPDATE",p.workspaceId(),caseId);if(cases.size()!=1)throw RunProblem.notFound();long caseGeneration=number(cases.getFirst(),"generation");

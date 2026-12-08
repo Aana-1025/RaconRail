@@ -40,6 +40,22 @@ public final class BoundedJdbcSessions implements SessionRepository<BoundedJdbcS
     }
     @Override public void save(SafeSession session){
         independent();if(session.isExpired())throw SessionEnvelope.invalid();
+        if (!session.changed) {
+            // Spring Session saves loaded sessions at response commit, even on reads.
+            // An unchanged session needs a currentness check but has nothing to persist.
+            AppPrincipal principal = session.principal();
+            long now = clock.millis();
+            long current = principal == null
+                    ? count("SELECT count(*) FROM rr_internal.spring_session WHERE session_id=? AND expiry_time>?", session.persistedId, now)
+                    : count("""
+                            SELECT count(*) FROM rr_internal.spring_session s
+                            JOIN rr.account a ON a.account_id=?
+                            WHERE s.session_id=? AND s.expiry_time>? AND s.principal_name=?
+                              AND a.state='ACTIVE' AND a.generation=?
+                            """, principal.accountId(), session.persistedId, now, principal.getName(), principal.generation());
+            if (current != 1) throw SessionEnvelope.invalid();
+            return;
+        }
         transaction.executeWithoutResult(status->{
             jdbc.execute("SET LOCAL lock_timeout='250ms'");jdbc.execute("SET LOCAL statement_timeout='2s'");jdbc.execute("SET LOCAL idle_in_transaction_session_timeout='2s'");
             jdbc.update("INSERT INTO rr.service_admission(singleton,queued_runs,nonterminal_runs,staged_pairs,staged_bytes) VALUES(1,0,0,0,0) ON CONFLICT(singleton) DO NOTHING");
@@ -57,7 +73,7 @@ public final class BoundedJdbcSessions implements SessionRepository<BoundedJdbcS
             int size=0;for(String name:session.raw.getAttributeNames()){Object value=session.raw.getAttribute(name);if(!(value instanceof Encoded encoded))throw SessionEnvelope.invalid();size=Math.addExact(size,encoded.bytes().length);if(size>262144)throw SessionEnvelope.invalid();}
             delegate.save(session.raw);
         });
-        session.fresh=false;session.persistedId=session.getId();
+        session.fresh=false;session.changed=false;session.persistedId=session.getId();
     }
     @Override public void deleteById(String id){independent();delegate.deleteById(id);}
     private boolean active(AppPrincipal p){return count("SELECT count(*) FROM rr.account WHERE account_id=? AND generation=? AND state='ACTIVE'",p.accountId(),p.generation())==1;}
@@ -65,15 +81,15 @@ public final class BoundedJdbcSessions implements SessionRepository<BoundedJdbcS
     private static void independent(){if(TransactionSynchronizationManager.isActualTransactionActive())throw new IllegalStateException("OUTER_TRANSACTION_FORBIDDEN");}
     @Override public void close(){implementation.destroy();}
     public final class SafeSession implements Session {
-        private final Session raw;private boolean fresh;private String persistedId;
-        SafeSession(Session raw,boolean fresh){this.raw=raw;this.fresh=fresh;persistedId=raw.getId();}
+        private final Session raw;private boolean fresh, changed;private String persistedId;
+        SafeSession(Session raw,boolean fresh){this.raw=raw;this.fresh=fresh;this.changed=fresh;persistedId=raw.getId();}
         public AppPrincipal principal(){SecurityContext context=getAttribute(SessionAttributeCodec.CONTEXT);return context==null?null:(AppPrincipal)context.getAuthentication().getPrincipal();}
         @Override public String getId(){return raw.getId();}
-        @Override public String changeSessionId(){Map<String,Object> decoded=new HashMap<>();for(String name:raw.getAttributeNames())decoded.put(name,getAttribute(name));String id=raw.changeSessionId();decoded.forEach(this::setAttribute);return id;}
+        @Override public String changeSessionId(){Map<String,Object> decoded=new HashMap<>();for(String name:raw.getAttributeNames())decoded.put(name,getAttribute(name));String id=raw.changeSessionId();changed=true;decoded.forEach(this::setAttribute);return id;}
         @Override @SuppressWarnings("unchecked") public <T>T getAttribute(String name){Object value=raw.getAttribute(name);return value==null?null:(T)codec.decode(raw.getId(),name,((Encoded)value).bytes());}
         @Override public Set<String>getAttributeNames(){return Set.copyOf(raw.getAttributeNames());}
-        @Override public void setAttribute(String name,Object value){if(value==null){raw.removeAttribute(name);return;}raw.setAttribute(name,new Encoded(codec.encode(raw.getId(),name,value)));}
-        @Override public void removeAttribute(String name){raw.removeAttribute(name);}
+        @Override public void setAttribute(String name,Object value){if(value==null){removeAttribute(name);return;}raw.setAttribute(name,new Encoded(codec.encode(raw.getId(),name,value)));changed=true;}
+        @Override public void removeAttribute(String name){if(raw.getAttribute(name)!=null){raw.removeAttribute(name);changed=true;}}
         @Override public Instant getCreationTime(){return raw.getCreationTime();}
         @Override public void setLastAccessedTime(Instant ignored){/* Polling never extends interactive activity. */}
         @Override public Instant getLastAccessedTime(){return raw.getLastAccessedTime();}

@@ -11,11 +11,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.*;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class IntakeJdbcIT {
     @TempDir Path stagingRoot;HikariDataSource control,worker,maintenance;JdbcTemplate jdbc;DataSourceTransactionManager controlTx,workerTx;StagingStore staging;Task<IntakeWork> task;Scheduler scheduler;IntakeService intakes;ValidationWorker validation;AppPrincipal principal;UUID account,workspace,caseId;java.time.Clock clock=java.time.Clock.systemUTC();
@@ -46,6 +49,22 @@ class IntakeJdbcIT {
     }
     @Test void twoHeldPairsRejectAThirdBeforeReadingItsBody(){
         byte[] p=provider(),a=application();submit("rr09_capacity_cmd_01",p,a);submit("rr09_capacity_cmd_02",p,a);var untouched=new InputStream(){@Override public int read(){fail("capacity rejection must precede body read");return -1;}};String digest=dev.reconrail.evidence.codec.EvidencePair.hash(p);assertEquals("intake_capacity_reached",assertThrows(IntakeProblem.class,()->intakes.receive(principal,caseId,"rr09_capacity_cmd_03",digest,dev.reconrail.evidence.codec.EvidencePair.hash(a),"multipart/form-data; boundary=x",null,null,untouched)).code());assertEquals(2,jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1",Long.class));}
+
+    @Test void receiptAndAdmissionUseOnlyTheLocksTheyNeed() {
+        var tx = new TransactionTemplate(controlTx);
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var receipt = tx.execute(status -> {
+                jdbc.queryForObject("SELECT account_id FROM rr.account WHERE account_id=? FOR KEY SHARE", UUID.class, account);
+                var submit = executor.submit(() -> submit("rr18_key_share_upload_01", provider(), application()));
+                return assertDoesNotThrow(() -> submit.get(5, TimeUnit.SECONDS)).view();
+            });
+            tx.executeWithoutResult(status -> {
+                jdbc.queryForObject("SELECT account_id FROM rr.account WHERE account_id=? FOR UPDATE", UUID.class, account);
+                var read = executor.submit(() -> intakes.detail(principal, caseId, UUID.fromString(receipt.id())));
+                assertEquals("VALIDATION_PENDING", assertDoesNotThrow(() -> read.get(5, TimeUnit.SECONDS)).state());
+            });
+        }
+    }
 
     @Test void immutableReviewPagesPreserveExactPresenceMoneyAndSourcePositions()throws Exception{
         scheduler.start();var accepted=await(submit("rr10_exact_review_0001",providerExact(),applicationAmbiguous()).view().id());var review=new InputReviewService(jdbc,controlTx,clock);

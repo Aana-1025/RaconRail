@@ -29,6 +29,37 @@ class JdbcSessionsIT {
     @Test void lateSaveCannotReviveClosedGeneration(){var p=user("closed");var s=authenticated(p);sessions.save(s);jdbc.update("UPDATE rr.account SET state='CLOSED' WHERE account_id=?",p.accountId());assertThrows(IllegalArgumentException.class,()->sessions.save(s));assertNull(sessions.findById(s.getId()));assertThrows(IllegalArgumentException.class,()->user("closed"));}
     @Test void loggedOutSessionCannotBeRecreatedByLateSave(){var p=user("logout");var s=authenticated(p);sessions.save(s);sessions.deleteById(s.getId());assertThrows(IllegalArgumentException.class,()->sessions.save(s));assertEquals(0L,jdbc.queryForObject("SELECT count(*) FROM rr_internal.spring_session",Long.class));}
     @Test void pollingCannotRefreshInteractiveTimestamp(){var p=user("poll");var s=authenticated(p);sessions.save(s);long before=jdbc.queryForObject("SELECT last_access_time FROM rr_internal.spring_session WHERE session_id=?",Long.class,s.getId());s.setLastAccessedTime(Instant.now().plusSeconds(100));sessions.save(s);assertEquals(before,jdbc.queryForObject("SELECT last_access_time FROM rr_internal.spring_session WHERE session_id=?",Long.class,s.getId()));}
+    @Test void unchangedSaveCompletesWhileAdmissionAndAccountAreLocked() throws Exception {
+        var principal = user("unchanged-save-lock");
+        var session = authenticated(principal);
+        sessions.save(session);
+        var loaded = sessions.findById(session.getId());
+        var locked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var holder = executor.submit(() -> new TransactionTemplate(manager).executeWithoutResult(status -> {
+                jdbc.queryForObject("SELECT singleton FROM rr.service_admission WHERE singleton=1 FOR UPDATE", Integer.class);
+                jdbc.queryForObject("SELECT account_id FROM rr.account WHERE account_id=? FOR UPDATE", UUID.class, principal.accountId());
+                locked.countDown();
+                try {
+                    assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+            }));
+            try {
+                assertTrue(locked.await(5, TimeUnit.SECONDS));
+                sessions.save(loaded);
+            } finally {
+                release.countDown();
+            }
+            holder.get(5, TimeUnit.SECONDS);
+        }
+        sessions.deleteById(session.getId());
+        assertThrows(IllegalArgumentException.class, () -> sessions.save(loaded));
+        assertNull(sessions.findById(session.getId()));
+    }
     @Test void corruptCiphertextAndRestartInvalidateRatherThanDeserialize(){var p=user("bytes");var s=authenticated(p);sessions.save(s);jdbc.update("UPDATE rr_internal.spring_session_attributes SET attribute_bytes=decode('aced0005','hex')");assertNull(sessions.findById(s.getId()));sessions.save(authenticated(p));sessions.invalidateForFreshKey();assertEquals(0L,jdbc.queryForObject("SELECT count(*) FROM rr_internal.spring_session",Long.class));}
     @Test void twoSubjectsMapByExactIdentityAndBootstrapScopeClears(){var a=user("alice");var b=user("bob");assertNotEquals(a.accountId(),b.accountId());assertEquals(a.accountId(),user("alice").accountId());assertEquals(0L,jdbc.queryForObject("SELECT count(*) FROM rr.workspace",Long.class));var tx=new TransactionTemplate(manager);tx.executeWithoutResult(s->{jdbc.queryForObject("SELECT set_config('rr.account_id',?,true)",String.class,a.accountId().toString());assertEquals(List.of(a.workspaceId()),jdbc.queryForList("SELECT workspace_id FROM rr.workspace",UUID.class));assertEquals(0L,jdbc.queryForObject("SELECT count(*) FROM rr.case_record",Long.class));});assertEquals(0L,jdbc.queryForObject("SELECT count(*) FROM rr.workspace",Long.class));}
     @Test void wrongReauthenticationSubjectDoesNotEnrollOrMutate(){var a=user("reauth-a");long before=jdbc.queryForObject("SELECT count(*) FROM rr.account",Long.class);assertThrows(IllegalArgumentException.class,()->binder.resolve("http://127.0.0.1/realms/test","new-wrong-subject",Instant.now(),Instant.now(),a));assertEquals(before,jdbc.queryForObject("SELECT count(*) FROM rr.account",Long.class));assertThrows(IllegalArgumentException.class,()->binder.resolve("http://127.0.0.1/realms/test","reauth-a",Instant.now(),Instant.now().minusSeconds(400),a));}

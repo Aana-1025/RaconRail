@@ -75,14 +75,14 @@ final class IntakeService {
         }
     }
 
-    View detail(AppPrincipal principal,UUID caseId,UUID intakeId){return transaction.execute(s->{limits();setWorkspace(principal.workspaceId());active(principal,false);return read(principal,caseId,intakeId);});}
+    View detail(AppPrincipal principal,UUID caseId,UUID intakeId){return transaction.execute(s->{limits();setWorkspace(principal.workspaceId());return read(principal,caseId,intakeId);});}
 
     private Reservation reserve(AppPrincipal principal,UUID caseId,String key,byte[] fingerprint,String providerDigest,String applicationDigest){
         limits();UUID intakeId=UUID.randomUUID(),handle=UUID.randomUUID();Instant now=now();
         int inserted=jdbc.update("INSERT INTO rr.command_effect(account_id,account_generation,action,client_key,fingerprint_version,fingerprint,effect_id,effect_kind,outcome_code,created_at) VALUES(?,?,'UPLOAD_INTAKE',?,'IntakeFingerprintV1',?,?,'INTAKE','RECEIVING',?) ON CONFLICT(account_id,account_generation,action,client_key) DO NOTHING",principal.accountId(),principal.generation(),key,fingerprint,intakeId,Timestamp.from(now));
-        if(inserted==0){var rows=jdbc.queryForList("SELECT fingerprint_version,fingerprint,effect_id,effect_kind FROM rr.command_effect WHERE account_id=? AND account_generation=? AND action='UPLOAD_INTAKE' AND client_key=?",principal.accountId(),principal.generation(),key);if(rows.size()!=1)throw IntakeProblem.unavailable();var row=rows.getFirst();if(!"IntakeFingerprintV1".equals(row.get("fingerprint_version"))||!"INTAKE".equals(row.get("effect_kind"))||!MessageDigest.isEqual(fingerprint,(byte[])row.get("fingerprint")))throw IntakeProblem.conflict();setWorkspace(principal.workspaceId());active(principal,false);return new Reservation((UUID)row.get("effect_id"),null,0,read(principal,caseId,(UUID)row.get("effect_id")));}
+        if(inserted==0){var rows=jdbc.queryForList("SELECT fingerprint_version,fingerprint,effect_id,effect_kind FROM rr.command_effect WHERE account_id=? AND account_generation=? AND action='UPLOAD_INTAKE' AND client_key=?",principal.accountId(),principal.generation(),key);if(rows.size()!=1)throw IntakeProblem.unavailable();var row=rows.getFirst();if(!"IntakeFingerprintV1".equals(row.get("fingerprint_version"))||!"INTAKE".equals(row.get("effect_kind"))||!MessageDigest.isEqual(fingerprint,(byte[])row.get("fingerprint")))throw IntakeProblem.conflict();setWorkspace(principal.workspaceId());return new Reservation((UUID)row.get("effect_id"),null,0,read(principal,caseId,(UUID)row.get("effect_id")));}
         var admission=jdbc.queryForMap("SELECT staged_pairs,staged_bytes FROM rr.service_admission WHERE singleton=1 FOR UPDATE");long pairs=((Number)admission.get("staged_pairs")).longValue(),bytes=((Number)admission.get("staged_bytes")).longValue();if(pairs>=2||bytes>40L*1024*1024-RESERVED_PAIR_BYTES)throw IntakeProblem.busy();
-        active(principal,true);setWorkspace(principal.workspaceId());jdbc.queryForMap("SELECT workspace_id FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE",principal.workspaceId(),principal.accountId());
+        lockActiveAccount(principal);setWorkspace(principal.workspaceId());jdbc.queryForMap("SELECT workspace_id FROM rr.workspace WHERE workspace_id=? AND account_id=? FOR UPDATE",principal.workspaceId(),principal.accountId());
         var cases=jdbc.queryForList("SELECT generation FROM rr.case_record WHERE workspace_id=? AND case_id=? AND state='ACTIVE' FOR UPDATE",principal.workspaceId(),caseId);if(cases.size()!=1)throw IntakeProblem.notFound();long caseGeneration=((Number)cases.getFirst().get("generation")).longValue();
         jdbc.update("INSERT INTO rr.intake(workspace_id,case_id,intake_id,state,first_received_at,expires_at,temporary_handle,received_bytes,slot_held,receipt_account_generation,receipt_case_generation,provider_sha256,application_sha256,staging_incarnation,staged_charge_bytes) VALUES(?,?,?,'RECEIVING',?,?,?,?,true,?,?,?,?,?,?)",principal.workspaceId(),caseId,intakeId,Timestamp.from(now),Timestamp.from(now.plus(Duration.ofHours(24))),handle,0,principal.generation(),caseGeneration,HexFormat.of().parseHex(providerDigest),HexFormat.of().parseHex(applicationDigest),gate.workIncarnation(),RESERVED_PAIR_BYTES);
         if(jdbc.update("UPDATE rr.service_admission SET staged_pairs=staged_pairs+1,staged_bytes=staged_bytes+?,updated_at=?,row_version=row_version+1 WHERE singleton=1",RESERVED_PAIR_BYTES,Timestamp.from(now))!=1)throw IntakeProblem.unavailable();
@@ -90,7 +90,7 @@ final class IntakeService {
     }
 
     private View pending(AppPrincipal principal,UUID caseId,Reservation reservation,long received){
-        limits();lockAdmission();active(principal,true);setWorkspace(principal.workspaceId());
+        limits();lockAdmission();lockActiveAccount(principal);setWorkspace(principal.workspaceId());
         if(jdbc.update("UPDATE rr.intake SET state='VALIDATION_PENDING',received_bytes=?,staged_charge_bytes=?,updated_at=?,row_version=row_version+1 WHERE workspace_id=? AND case_id=? AND intake_id=? AND state='RECEIVING' AND temporary_handle=?",received,received,Timestamp.from(now()),principal.workspaceId(),caseId,reservation.intakeId(),reservation.handle())!=1)throw IntakeProblem.unavailable();
         long slack=RESERVED_PAIR_BYTES-received;if(jdbc.update("UPDATE rr.service_admission SET staged_bytes=staged_bytes-?,updated_at=?,row_version=row_version+1 WHERE singleton=1 AND staged_bytes>=?",slack,Timestamp.from(now()),slack)!=1)throw IntakeProblem.unavailable();
         scheduler.schedule(new IntakeWork(1,principal.workspaceId(),caseId,reservation.intakeId(),principal.generation(),reservation.caseGeneration()),now());return read(principal,caseId,reservation.intakeId());
@@ -141,7 +141,14 @@ final class IntakeService {
         var rows=jdbc.query(sql,(rs,n)->{String state=rs.getString("state"),error=rs.getString("last_error_code");UUID input=rs.getObject("input_version_id",UUID.class);boolean accepted="ACCEPTED".equals(state)&&input!=null;return new View(rs.getObject("intake_id",UUID.class).toString(),state,error==null?List.of():List.of(new ErrorEntry("/",error)),accepted?new Counts(rs.getLong("payments"),rs.getLong("charges"),rs.getLong("orders")):null,accepted?input.toString():null,accepted?rs.getLong("validation_system_ms"):null,rs.getTimestamp("expires_at").toInstant(),null);},principal.workspaceId(),caseId,intakeId,principal.accountId(),principal.generation());if(rows.size()!=1)throw IntakeProblem.notFound();return rows.getFirst();
     }
 
-    private void active(AppPrincipal principal,boolean lock){String suffix=lock?" FOR UPDATE":" FOR SHARE";var rows=jdbc.queryForList("SELECT account_id FROM rr.account WHERE account_id=? AND generation=? AND state='ACTIVE'"+suffix,principal.accountId(),principal.generation());if(rows.size()!=1)throw IntakeProblem.notFound();}
+    private void lockActiveAccount(AppPrincipal principal) {
+        // Lock against generation/state changes while allowing command records' foreign-key checks.
+        var rows = jdbc.queryForList("""
+            SELECT account_id FROM rr.account WHERE account_id=? AND generation=? AND state='ACTIVE'
+            FOR NO KEY UPDATE
+            """, principal.accountId(), principal.generation());
+        if (rows.size() != 1) throw IntakeProblem.notFound();
+    }
     private void setWorkspace(UUID workspace){jdbc.queryForObject("SELECT set_config('rr.workspace_id',?,true)",String.class,workspace.toString());}
     private void limits(){jdbc.execute("SET LOCAL lock_timeout='250ms'");jdbc.execute("SET LOCAL statement_timeout='2s'");jdbc.execute("SET LOCAL idle_in_transaction_session_timeout='2s'");}
     private Instant now(){return clock.instant().truncatedTo(ChronoUnit.MICROS);}
