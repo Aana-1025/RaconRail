@@ -23,7 +23,7 @@ export function Shell() {
       {/^\/cases\/[^/]+\/inputs\/[^/]+$/.test(location.pathname)&&<Link className={styles.workspaceLink} to={`${location.pathname}/review`}>Review run <Arrow/></Link>}
       <Link className={styles.workspaceLink} to="/cases">Workspace <Arrow/></Link>
     </header>
-    <main id="main" ref={main}><Outlet/></main>
+    <main id="main" ref={main} tabIndex={-1}><Outlet/></main>
     <footer className={styles.footer}><Link to="/" className={styles.footerBrand}>reconrail</Link><span>Two saved perspectives. Clearer questions.</span><span>Development shell · synthetic example only</span></footer>
   </div>;
 }
