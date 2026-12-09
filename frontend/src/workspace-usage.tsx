@@ -18,7 +18,7 @@ export function WorkspaceUsagePage({ api, children }: { api: CaseTransport; chil
     queryKey: ['workspace-usage', accountId, workspaceId, sessionGeneration],
     queryFn: ({ signal }) => api.usage(signal),
   });
-  return <main className={styles.page}>
+  return <div className={styles.page}>
     <nav className={styles.breadcrumb} aria-label="Breadcrumb"><Link to="/cases">Cases</Link></nav>
     <header className={styles.caseHeader}><div>
       <p className={styles.eyebrow}>Private account</p>
@@ -36,7 +36,7 @@ export function WorkspaceUsagePage({ api, children }: { api: CaseTransport; chil
       {!usage.isFetching && !usage.isError && usage.data && <Snapshot usage={usage.data}/>}
     </section>
     {children}
-  </main>;
+  </div>;
 }
 
 function Snapshot({ usage }: { usage: WorkspaceUsage }) {

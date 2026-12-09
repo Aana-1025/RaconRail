@@ -117,7 +117,7 @@ export function ClosureStatusPage({ api }: { api: ClosureTransport }) {
     }
   }
 
-  return <main className={styles.page}>
+  return <div className={styles.page}>
     <nav className={styles.breadcrumb} aria-label="Breadcrumb"><Link to="/">Home</Link></nav>
     <header className={styles.caseHeader}><div><h1 tabIndex={-1}>Account closure status</h1></div></header>
     <section className={`${styles.paper} ${styles.usagePaper}`}>
@@ -137,5 +137,5 @@ export function ClosureStatusPage({ api }: { api: ClosureTransport }) {
         {operation.retentionBreach && <p>Backup retirement exceeded its retention deadline.</p>}
       </div>}
     </section>
-  </main>;
+  </div>;
 }

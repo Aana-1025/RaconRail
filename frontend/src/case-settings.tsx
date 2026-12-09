@@ -16,7 +16,7 @@ export function CaseSettingsPage({ api }: { api: CaseTransport }) {
     queryFn: ({ signal }) => api.revision(caseId, signal),
     refetchOnWindowFocus: false,
   });
-  return <main className={styles.page}>
+  return <div className={styles.page}>
     <nav className={styles.breadcrumb} aria-label="Breadcrumb">
       <Link to="/cases">Cases</Link><span aria-hidden="true">/</span><Link to={`/cases/${caseId}`}>Case</Link>
     </nav>
@@ -24,7 +24,7 @@ export function CaseSettingsPage({ api }: { api: CaseTransport }) {
     {revision.isPending ? <p role="status">Reading the current case revision…</p>
       : revision.isError ? <p className={styles.error} role="alert">Case settings are unavailable.</p>
       : <Settings key={caseId} api={api} initial={revision.data} canDelete={session.capabilities.includes('DELETE_CASE')}/>}
-  </main>;
+  </div>;
 }
 
 function Settings({ api, initial, canDelete }: { api: CaseTransport; initial: CaseRevision; canDelete: boolean }) {
@@ -230,12 +230,12 @@ export function CaseOperationPage({ api }: { api: CaseTransport }) {
     RETIREMENT_PENDING: 'Active case data has been removed. Backup retirement remains pending.',
     RETIRED: 'Data retirement is verified.',
   } as const;
-  return <main className={styles.page}><section className={styles.paper}>
+  return <div className={styles.page}><section className={styles.paper}>
     <h1 tabIndex={-1}>Case deletion status</h1>
     {status.isPending ? <p role="status">Checking deletion status…</p>
       : status.isError ? <p role="alert">Deletion status is unavailable.</p>
       : <p role="status">{message[status.data.phase]} {status.data.retentionBreach && 'Retention is overdue.'}</p>}
     <button type="button" className={styles.secondary} disabled={status.isFetching} onClick={() => void status.refetch()}>Refresh status</button>
     <Link className={styles.secondary} to="/cases">Back to cases</Link>
-  </section></main>;
+  </section></div>;
 }
