@@ -46,6 +46,7 @@ function FindingsWorkspace({runs, cases, scope, findingId}:{
   const [selected, setSelected] = useState<FindingFilters>({});
   const [pages, setPages] = useState<string[]>([]);
   const heading = useRef<HTMLHeadingElement>(null);
+  const findingListHeading = useRef<HTMLHeadingElement>(null);
   const cursor = pages.at(-1);
   const status = useQuery({
     queryKey:['published-run', ...scope],
@@ -100,7 +101,7 @@ function FindingsWorkspace({runs, cases, scope, findingId}:{
     <CheckSummary summary={summary}/>
     <div className={skin.workspace}>
       <section className={styles.paper} aria-labelledby="finding-list-title">
-        <h2 id="finding-list-title">Findings</h2>
+        <h2 id="finding-list-title" ref={findingListHeading} tabIndex={-1}>Findings</h2>
         <div className={skin.filters}>
           {filters.map(({key,name,options,format}) => <label key={key}>{name}
             <select value={selected[key] ?? ''} onChange={event => changeFilter(key,event.target.value)}>
@@ -113,7 +114,11 @@ function FindingsWorkspace({runs, cases, scope, findingId}:{
           <div role="alert">
             <p>{page.error instanceof ApiFailure && page.error.code === 'invalid_cursor'
               ? 'This page link expired. Return to the first page.' : 'This page could not be opened.'}</p>
-            <button className={styles.secondary} onClick={() => cursor ? setPages([]) : void page.refetch()}>
+            <button className={styles.secondary} onClick={() => {
+              findingListHeading.current?.focus();
+              if (cursor) setPages([]);
+              else void page.refetch();
+            }}>
               {cursor ? 'First page' : 'Retry findings'}
             </button>
           </div> : <>
