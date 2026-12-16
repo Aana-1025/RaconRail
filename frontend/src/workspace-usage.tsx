@@ -29,8 +29,10 @@ export function WorkspaceUsagePage({ api, children }: { api: CaseTransport; chil
       <header><div>
         <h2 id="usage-snapshot">Storage snapshot</h2>
         <p>Availability can change before new work is admitted.</p>
-      </div><button type="button" className={styles.secondary} disabled={usage.isFetching}
-        onClick={() => void usage.refetch()}>Refresh usage</button></header>
+      </div><button type="button" className={styles.secondary} aria-disabled={usage.isFetching}
+        onClick={() => {
+          if (!usage.isFetching) void usage.refetch({ cancelRefetch: false });
+        }}>Refresh usage</button></header>
       {usage.isFetching && <p role="status">Reading current workspace usage…</p>}
       {!usage.isFetching && usage.isError && <p className={styles.error} role="alert">Workspace usage is unavailable. Refresh to try again.</p>}
       {!usage.isFetching && !usage.isError && usage.data && <Snapshot usage={usage.data}/>}

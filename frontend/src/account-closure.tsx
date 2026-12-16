@@ -100,13 +100,14 @@ export function ClosureStatusPage({ api }: { api: ClosureTransport }) {
 
   async function check(event: FormEvent) {
     event.preventDefault();
-    if (active.current) return;
+    const value = receipt.trim();
+    if (active.current || !value) return;
     const request = new AbortController();
     active.current = request;
     setBusy(true);
     setOperation(undefined);
     setNotice('');
-    try { setOperation(await api.status(receipt.trim(), request.signal)); }
+    try { setOperation(await api.status(value, request.signal)); }
     catch (failure) {
       if (request.signal.aborted) return;
       setNotice(failure instanceof ApiFailure && failure.status === 404 ? 'This receipt is invalid or has expired.'
@@ -127,8 +128,9 @@ export function ClosureStatusPage({ api }: { api: ClosureTransport }) {
       <form onSubmit={check}>
         <label htmlFor="closure-receipt">Closure receipt</label>{' '}
         <input id="closure-receipt" type="text" value={receipt} maxLength={43} autoComplete="off" spellCheck={false} required
-          onChange={event => { setReceipt(event.target.value); setIssued(false); setOperation(undefined); setNotice(''); }} disabled={busy}/>{' '}
-        <button type="submit" className={styles.secondary} disabled={busy || !receipt.trim()}>{busy ? 'Checking…' : 'Check status'}</button>
+          onChange={event => { setReceipt(event.target.value); setIssued(false); setOperation(undefined); setNotice(''); }} readOnly={busy}/>{' '}
+        <button type="submit" className={styles.secondary} disabled={!receipt.trim()}
+          aria-disabled={busy || !receipt.trim()}>{busy ? 'Checking…' : 'Check status'}</button>
       </form>
       {notice && <p role="alert" className={styles.error}>{notice}</p>}
       {operation && <div role="status"><p><strong>{phases[operation.phase]}</strong></p>
