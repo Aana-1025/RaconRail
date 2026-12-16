@@ -81,6 +81,8 @@ function FindingsWorkspace({runs, cases, scope, findingId}:{
   </div>;
   const run = status.data!;
   const summary = run.summary!;
+  const canGoBack = page.isSuccess && pages.length > 0;
+  const nextCursor = page.isSuccess ? page.data.nextCursor : undefined;
 
   return <div className={styles.page}>
     <nav className={styles.breadcrumb} aria-label="Breadcrumb">
@@ -125,12 +127,13 @@ function FindingsWorkspace({runs, cases, scope, findingId}:{
                 </Link>
               </li>)}
             </ul>
-            <nav aria-label="Finding pages" className={skin.paging}>
-              <button className={styles.secondary} disabled={!cursor} onClick={() => setPages(p => p.slice(0,-1))}>Previous page</button>
-              <button className={styles.secondary} disabled={!page.data.nextCursor}
-                onClick={() => {const next = page.data.nextCursor; if (next) setPages(p => [...p,next]);}}>Next page</button>
-            </nav>
           </>}
+        <nav aria-label="Finding pages" className={skin.paging}>
+          <button className={styles.secondary} aria-disabled={!canGoBack} tabIndex={canGoBack ? undefined : -1}
+            onClick={() => { if (canGoBack) setPages(p => p.slice(0,-1)); }}>Previous page</button>
+          <button className={styles.secondary} aria-disabled={!nextCursor} tabIndex={nextCursor ? undefined : -1}
+            onClick={() => { if (nextCursor) setPages(p => [...p,nextCursor]); }}>Next page</button>
+        </nav>
       </section>
       {findingId && (detail.isPending ? <p role="status">Opening evidence…</p> : detail.isError ?
         <section className={styles.paper}><h2>Finding unavailable</h2><p role="alert">This finding could not be opened.</p>
