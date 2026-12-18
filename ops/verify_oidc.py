@@ -40,7 +40,7 @@ def run_canonical(domain,layout,value):
             return b'\x04'+struct.pack('>q',micros)
         raise ValueError(kind)
     return domain.encode('ascii')+b'\0'+struct.pack('>I',1)+obj(layout,value)
-def verify(root,env,evidence,*,runtime=None):
+def verify(root,env,evidence,*,runtime=None,extra_users=()):
     stage='setup';container=None;app=None;checks=[]
     def port():
         with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
@@ -68,7 +68,7 @@ def verify(root,env,evidence,*,runtime=None):
     try:
         if not fixture_root.resolve().is_relative_to(root.resolve()):raise RuntimeError('Unsafe temporary root')
         with tempfile.TemporaryDirectory(prefix='rr-oidc-',dir=fixture_root) as directory:
-            temp=Path(directory);client_secret=secrets.token_urlsafe(32);passwords={u:secrets.token_urlsafe(20) for u in ['alice','bob']}
+            temp=Path(directory);client_secret=secrets.token_urlsafe(32);passwords={u:secrets.token_urlsafe(20) for u in ('alice','bob',*extra_users)}
             realm={'realm':'reconrail','enabled':True,'duplicateEmailsAllowed':True,'registrationAllowed':False,'resetPasswordAllowed':False,'clients':[{'clientId':'reconrail-local','enabled':True,'publicClient':False,'secret':client_secret,'standardFlowEnabled':True,'directAccessGrantsEnabled':False,'redirectUris':[origin+'/login/oauth2/code/reconrail'],'webOrigins':[origin],'attributes':{'pkce.code.challenge.method':'S256'}}],'users':[{'username':u,'firstName':'Local','lastName':'Fixture','enabled':True,'email':'same-synthetic@example.invalid','emailVerified':True,'credentials':[{'type':'password','value':passwords[u],'temporary':False}]} for u in passwords]}
             realmfile=temp/'realm.json';realmfile.write_text(json.dumps(realm),encoding='utf-8')
             idp_network,idp_port=runtime.idp_network() if runtime else (['--publish',f'127.0.0.1:{kcport}:8080'],[])
@@ -322,6 +322,16 @@ def verify(root,env,evidence,*,runtime=None):
                             if findings_flow:
                                 stage='findings-flow'
                                 verify_findings(root,env,temp,evidence,origin,case_id,run_id,input_id,browser,other,check,run_status.json(),review,run_body,run_headers,run_canonical,login,BrowserSession)
+                                if extra_users:
+                                    # The long workload uses separate users. Reset the original
+                                    # fixture session before the remaining lifecycle assertions.
+                                    browser.cookies.clear()
+                                    signed_in,_=login(browser,'alice')
+                                    resumed=browser.get(origin+'/api/session',timeout=5)
+                                    check('original synthetic account signs in again after the workload',
+                                        redirects(signed_in,'/cases') and resumed.status_code==200
+                                        and resumed.json()['workspaceId']==alice['workspaceId'])
+                                    csrf=browser.get(origin+'/api/csrf',timeout=5).json()
                             if os.environ.get('RR_HISTORY_FLOW')=='1':
                                 stage='history-flow'
                                 from verify_history import verify_history
