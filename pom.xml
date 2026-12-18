@@ -8,6 +8,7 @@
   <properties>
     <java.version>25</java.version><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.build.outputTimestamp>2026-11-16T00:00:00Z</project.build.outputTimestamp>
+    <postgresql.version>42.7.15</postgresql.version>
     <rr.node>${env.RR_NODE}</rr.node><rr.npm.cli>${env.RR_NPM_CLI}</rr.npm.cli>
   </properties>
   <dependencies>
