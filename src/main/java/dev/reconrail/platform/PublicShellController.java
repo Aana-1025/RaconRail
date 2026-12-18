@@ -12,7 +12,8 @@ public class PublicShellController {
             "/cases/{caseId}/inputs", "/cases/{caseId}/inputs/{inputId}",
             "/cases/{caseId}/inputs/{inputId}/review",
             "/cases/{caseId}/runs/{runId}", "/cases/{caseId}/runs/{runId}/findings",
-            "/cases/{caseId}/runs/{runId}/findings/{findingId}", "/operations/{operationId}", "/account", "/closure-status"})
+            "/cases/{caseId}/runs/{runId}/findings/{findingId}", "/operations/{operationId}", "/account", "/closure-status",
+            "/unavailable"})
     public String shell() {
         return "forward:/index.html";
     }

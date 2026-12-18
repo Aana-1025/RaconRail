@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Link, NavLink, Outlet, useLocation } from 'react-router';
+import { Link, NavLink, Outlet, useLocation, useMatches } from 'react-router';
 import styles from './shell.module.css';
 
 const Arrow = () => <span aria-hidden="true">↗</span>;
@@ -13,7 +13,11 @@ class LensBoundary extends Component<{ children: ReactNode }, { failed: boolean 
 
 export function Shell() {
   const location = useLocation();
+  const pageName = useMatches().at(-1)?.handle;
   const main = useRef<HTMLElement>(null);
+  useEffect(() => {
+    document.title = typeof pageName === 'string' ? `${pageName} | ReconRail` : 'ReconRail';
+  }, [pageName]);
   useEffect(() => { main.current?.querySelector<HTMLHeadingElement>('h1')?.focus(); }, [location.pathname]);
   return <div className={styles.app}>
     <a className={styles.skip} href="#main">Skip to content</a>
@@ -24,7 +28,7 @@ export function Shell() {
       <Link className={styles.workspaceLink} to="/cases">Workspace <Arrow/></Link>
     </header>
     <main id="main" ref={main} tabIndex={-1}><Outlet/></main>
-    <footer className={styles.footer}><Link to="/" className={styles.footerBrand}>reconrail</Link><span>Two saved perspectives. Clearer questions.</span><span>Development shell · synthetic example only</span></footer>
+    <footer className={styles.footer}><Link to="/" className={styles.footerBrand}>reconrail</Link><span>Two saved perspectives. Clearer questions.</span><span>Sandbox evidence only</span></footer>
   </div>;
 }
 
@@ -138,7 +142,7 @@ export function EvidencePlayground() {
 }
 
 export function Guide() {
-  return <article className={styles.document}><p className={styles.eyebrow}>The ReconRail guide</p><h1 tabIndex={-1}>Start with the evidence.</h1><p className={styles.lead}>ReconRail is designed to compare two saved sandbox observations against explicit expectations.</p><ol className={styles.guideSteps}><li><h2>Save two independent perspectives</h2><p>One provider artifact and one application-order artifact. The supported contract is strict JSON with declared versions, identities and observation context. Raw provider responses are not accepted as-is.</p></li><li><h2>Review before drawing a conclusion</h2><p>Check the order-to-PaymentIntent and latest-Charge links. Missing or ambiguous evidence must remain visible. Observation time is different from upload time.</p></li><li><h2>Keep the questions separate</h2><p>State, amount and currency each have their own eligibility and limitations. An individually consistent check does not mean a payment is repaired or globally correct.</p></li></ol><aside className={styles.notice}><h2>This build is a shell</h2><p>Sign-in, uploads, validation, analysis, saved history, deletion and closure are not connected yet. The guided example uses fixed synthetic values; it does not run the financial evaluator.</p></aside><Link className={styles.primary} to="/example">Explore the example <Arrow/></Link></article>;
+  return <article className={styles.document}><p className={styles.eyebrow}>The ReconRail guide</p><h1 tabIndex={-1}>Start with the evidence.</h1><p className={styles.lead}>ReconRail is designed to compare two saved sandbox observations against explicit expectations.</p><ol className={styles.guideSteps}><li><h2>Save two independent perspectives</h2><p>One provider artifact and one application-order artifact. The supported contract is strict JSON with declared versions, identities and observation context. Raw provider responses are not accepted as-is.</p></li><li><h2>Review before drawing a conclusion</h2><p>Check the order-to-PaymentIntent and latest-Charge links. Missing or ambiguous evidence must remain visible. Observation time is different from upload time.</p></li><li><h2>Keep the questions separate</h2><p>State, amount and currency each have their own eligibility and limitations. An individually consistent check does not mean a payment is repaired or globally correct.</p></li></ol><aside className={styles.notice}><h2>Try the sandbox example</h2><p>Explore fixed synthetic evidence first. Open your workspace when you are ready to compare your own supported sandbox files.</p></aside><Link className={styles.primary} to="/example">Explore the example <Arrow/></Link></article>;
 }
 export function Example() {
   return <><header className={styles.exampleHeading}><p className={styles.eyebrow}>Look closer</p><h1 tabIndex={-1}>Two perspectives, side by side.</h1><p>Explore a fixed synthetic illustration. Select a source, change perspective or turn the comparison lens.</p></header><EvidencePlayground/></>;
@@ -147,5 +151,5 @@ export function Unavailable() {
   return <section className={styles.document}><p className={styles.eyebrow}>Not connected in this slice</p><h1 tabIndex={-1}>This control is coming later.</h1><p className={styles.lead}>Private case creation and reopening are available now.</p><p>Evidence intake and account lifecycle controls are still gated. This page cannot accept files, credentials, or destructive requests.</p><div className={styles.actions}><Link className={styles.primary} to="/cases">Open private cases <Arrow/></Link><Link className={styles.secondary} to="/guide">Read the guide</Link></div></section>;
 }
 export function MissingPage() {
-  return <section className={styles.document}><p className={styles.eyebrow}>Page unavailable</p><h1 tabIndex={-1}>Let’s find your way back.</h1><p>This page is not part of the current shell.</p><Link className={styles.primary} to="/">Return to overview <Arrow/></Link></section>;
+  return <section className={styles.document}><p className={styles.eyebrow}>Page unavailable</p><h1 tabIndex={-1}>Let’s find your way back.</h1><p>Return to the overview to find the guide or open your workspace.</p><Link className={styles.primary} to="/">Return to overview <Arrow/></Link></section>;
 }
