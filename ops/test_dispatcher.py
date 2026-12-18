@@ -46,21 +46,50 @@ class DispatcherPolicy(unittest.TestCase):
 
 class ScopedSuitePolicy(unittest.TestCase):
     def test_domain_overrides_remain_task_scoped(self):
-        manifest=json.loads((rr.ROOT/'ops/commands.json').read_text())
-        self.assertEqual('BLOCKED',manifest['suites']['domain']['status'])
-        expected={f'RR-{stage:02d}{suffix}' for stage in range(4,12) for suffix in ('','.1','.2')}
-        self.assertEqual(expected,set(manifest['task_suites']))
-        self.assertEqual('BLOCKED',manifest['suites']['all']['status'])
-        integrations={'RR-06':'security-integration','RR-07':'fault-integration','RR-08':'case-integration','RR-09':'intake-integration','RR-10':'input-review-integration','RR-11':'run-integration'}
-        for task in manifest['task_suites']:
-            prefix=task[:5]
-            if prefix in integrations:
-                suite=next(iter(manifest['task_suites'][task].values()))
-                self.assertEqual('IMPLEMENTED',suite['status'])
-                self.assertIn(integrations[prefix],suite['commands'])
-                continue
-            suite=manifest['task_suites'][task]['domain']
-            self.assertIn('domain-codec' if task.startswith('RR-04') else 'domain-evaluator',suite['commands'])
-            self.assertIn('evaluator not included in this scope' if task.startswith('RR-04') else 'no HTTP/persistence/recovery acceptance',suite['scope'])
+        manifest = json.loads((rr.ROOT / 'ops/commands.json').read_text(encoding='utf-8'))
+        self.assertEqual('BLOCKED', manifest['suites']['domain']['status'])
+        domain_overrides = {task: suites['domain'] for task, suites in manifest['task_suites'].items()
+                            if 'domain' in suites}
+        expected = {
+            'RR-04': ('domain-codec', 'evaluator not included in this scope'),
+            'RR-05': ('domain-evaluator', 'no HTTP/persistence/recovery acceptance'),
+        }
+        self.assertEqual({task + suffix for task in expected for suffix in ('', '.1', '.2')},
+                         set(domain_overrides))
+        for task, suite in domain_overrides.items():
+            with self.subTest(task=task):
+                command, scope = expected[task.split('.')[0]]
+                self.assertEqual('IMPLEMENTED', suite['status'])
+                self.assertIn(command, suite['commands'])
+                self.assertIn(scope, suite['scope'])
+
+    def test_integration_overrides_keep_their_named_suites(self):
+        manifest = json.loads((rr.ROOT / 'ops/commands.json').read_text(encoding='utf-8'))
+        integrations = {
+            'RR-06': ('security', 'security-integration'),
+            'RR-07': ('fault', 'fault-integration'),
+            'RR-08': ('ui', 'case-integration'),
+            'RR-09': ('http', 'intake-integration'),
+            'RR-10': ('pg', 'input-review-integration'),
+            'RR-11': ('fault', 'run-integration'),
+            'RR-12': ('fault', 'output-integration'),
+            'RR-13': ('ui', 'findings-integration'),
+            'RR-14': ('ui', 'history-integration'),
+            'RR-15': ('pg', 'usage-integration'),
+        }
+        for parent, (name, command) in integrations.items():
+            for suffix in ('', '.1', '.2'):
+                task = parent + suffix
+                with self.subTest(task=task, suite=name):
+                    suite = manifest['task_suites'][task][name]
+                    self.assertEqual('IMPLEMENTED', suite['status'])
+                    self.assertIn(command, suite['commands'])
+
+    def test_task_overrides_keep_full_release_suite_blocked(self):
+        manifest = json.loads((rr.ROOT / 'ops/commands.json').read_text(encoding='utf-8'))
+        self.assertEqual('BLOCKED', manifest['suites']['all']['status'])
+        for task, suites in manifest['task_suites'].items():
+            with self.subTest(task=task):
+                self.assertNotIn('all', suites)
 
 if __name__=='__main__':unittest.main()
