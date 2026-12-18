@@ -70,6 +70,9 @@ class OidcConfiguration {
                 .successHandler((r,s,a)->ClosureReauthentication.finish(r,s,clock))
                 .failureHandler((r,s,x)->{String code=x instanceof OAuth2AuthenticationException a?a.getError().getErrorCode():"LOGIN_PROOF_FAILED";if(!Set.of("invalid_nonce","invalid_id_token","authorization_request_not_found","invalid_grant","invalid_token_response","invalid_state_parameter","invalid_request","invalid_client").contains(code))code="LOGIN_PROOF_FAILED";org.slf4j.LoggerFactory.getLogger(OidcConfiguration.class).warn("Login denied: {}",code);s.sendRedirect("/sign-in?error=login");}))
             .logout(c->c.logoutUrl("/api/auth/logout").invalidateHttpSession(true).clearAuthentication(true).logoutSuccessHandler((r,s,a)->{var cookie=new jakarta.servlet.http.Cookie(env.getProperty("rr.auth.development",Boolean.class,false)?"rr_dev_session":"__Host-rr_session","");cookie.setPath("/");cookie.setHttpOnly(true);cookie.setSecure(!env.getProperty("rr.auth.development",Boolean.class,false));cookie.setMaxAge(0);cookie.setAttribute("SameSite","Lax");s.addCookie(cookie);s.setStatus(204);}));
+        // Resolving a JDBC-backed session can fail before MVC controller advice runs.
+        http.addFilterBefore(new ApiDatabaseAvailabilityFilter(),
+                org.springframework.security.web.context.SecurityContextHolderFilter.class);
         http.addFilterBefore(new OncePerRequestFilter(){
             @Override protected void doFilterInternal(HttpServletRequest r,HttpServletResponse s,FilterChain chain)throws ServletException,IOException{
                 if(!java.net.URI.create(origin).getRawAuthority().equals(r.getHeader("Host"))){s.setStatus(400);return;}
