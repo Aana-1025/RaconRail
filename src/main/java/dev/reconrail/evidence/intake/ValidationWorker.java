@@ -12,17 +12,23 @@ import java.time.*;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Profile;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
 @Profile("auth")
 final class ValidationWorker {
-    private static final int INSERT_BATCH_SIZE = 128;
+    private static final Logger LOG = LoggerFactory.getLogger(ValidationWorker.class);
+    // Larger batches reduce round trips while keeping each statement well within PostgreSQL's bind limit.
+    static final int INSERT_BATCH_SIZE = 512;
     private record Receipt(UUID handle,String state,long bytes,byte[] providerDigest,byte[] applicationDigest,Map<String,Object> providerNamespace,Map<String,Object> applicationNamespace) {}
     private record Accepted(UUID inputId,long charge) {}
     private record PreparedInput(UUID id, Map<String,Object> providerNamespace, Map<String,Object> applicationNamespace,
@@ -61,8 +67,21 @@ final class ValidationWorker {
         catch(EvidenceException invalid){reject(scope,work,receipt,"INVALID_EVIDENCE");return;}
         long elapsed=Math.max(0,(System.nanoTime()-started)/1_000_000L);
         PreparedInput prepared = prepare(work, pair, provider, application);
-        Accepted accepted=gate.transaction(scope,()->transaction.execute(s->accept(work,pair,prepared,provider,application,elapsed)));
+        Accepted accepted = persist(scope, work, pair, prepared, provider, application, elapsed);
         if(accepted.inputId()==null)cleanupTerminal(scope,work,receipt);else cleanupAccepted(scope,work,receipt);
+    }
+
+    private Accepted persist(AuthorityScope scope, IntakeWork work, EvidencePair.Pair pair, PreparedInput prepared,
+                             byte[] provider, byte[] application, long elapsed) {
+        long attemptStarted = System.nanoTime();
+        try {
+            return gate.transaction(scope, () -> transaction.execute(s -> accept(work, pair, prepared, provider, application, elapsed)));
+        } catch (QueryTimeoutException | TransactionTimedOutException rolledBack) {
+            // The first callback rolled back. Recheck authority and reuse the prepared pair in one fresh attempt.
+            LOG.info("Retrying intake acceptance after a database timeout");
+            long retryElapsed = elapsed + Math.max(0, (System.nanoTime() - attemptStarted) / 1_000_000L);
+            return gate.transaction(scope, () -> transaction.execute(s -> accept(work, pair, prepared, provider, application, retryElapsed)));
+        }
     }
 
     private Receipt claim(IntakeWork work){

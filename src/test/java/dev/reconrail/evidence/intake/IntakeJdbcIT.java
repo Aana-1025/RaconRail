@@ -16,6 +16,9 @@ import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.*;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -46,7 +49,8 @@ class IntakeJdbcIT {
         var replay=submit("rr09_valid_command_0001",provider,application);assertTrue(replay.replay());assertEquals(accepted.id(),replay.view().id());
     }
     @Test void laterBatchFailureRollsBackWholePairAndAllowsExactRetry() {
-        String records = java.util.stream.IntStream.range(0, 129)
+        int orderCount = ValidationWorker.INSERT_BATCH_SIZE + 1;
+        String records = java.util.stream.IntStream.range(0, orderCount)
             .mapToObj(index -> "{\"kind\":\"order\",\"id\":\"order_" + index + "\",\"observation\":{}}")
             .collect(java.util.stream.Collectors.joining(",", "[", "]"));
         byte[] app = root("application", "rr-app-export-v1", records).getBytes(StandardCharsets.UTF_8);
@@ -76,8 +80,8 @@ class IntakeJdbcIT {
         validation.execute(work);
         var accepted = intakes.detail(principal, caseId, intake);
         assertEquals("ACCEPTED", accepted.state());
-        assertEquals(new IntakeService.Counts(1, 1, 129), accepted.counts());
-        assertEquals(129, scoped("SELECT count(DISTINCT source_ordinal) FROM rr.application_order WHERE workspace_id=?", Integer.class, workspace));
+        assertEquals(new IntakeService.Counts(1, 1, orderCount), accepted.counts());
+        assertEquals(orderCount, scoped("SELECT count(DISTINCT source_ordinal) FROM rr.application_order WHERE workspace_id=?", Integer.class, workspace));
         assertEquals(scoped("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?", Long.class, workspace),
             scoped("SELECT charged_bytes FROM rr.quota_allocation WHERE workspace_id=?", Long.class, workspace));
         assertEquals(0L, jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1", Long.class));
@@ -85,6 +89,43 @@ class IntakeJdbcIT {
 
     @Test void invalidWholePairRejectsWithoutAcceptedBytesAndPreservesCapacity()throws Exception{
         byte[] provider=provider(),invalid=application().clone();invalid[invalid.length-2]='x';scheduler.start();var receipt=submit("rr09_invalid_cmd_0001",provider,invalid);var rejected=await(receipt.view().id());assertEquals("REJECTED",rejected.state());assertNull(rejected.inputVersionId());awaitCleanup();assertEquals(0,scoped("SELECT count(*) FROM rr.artifact WHERE workspace_id=?",Integer.class,workspace));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans={false,true})
+    void acceptanceTimeoutReplaysOnceAfterRollback(boolean persistent) throws Exception {
+        UUID intake = UUID.fromString(submit("rr18_accept_timeout_01",provider(),application()).view().id());
+        var work = new IntakeWork(1,workspace,caseId,intake,1,1);
+        var faultingJdbc = new JdbcTemplate(worker) {
+            private int orderWrites;
+            @Override public int update(String sql,Object... args) {
+                int updated = super.update(sql,args);
+                if (sql.startsWith("INSERT INTO rr.application_order") && (++orderWrites==1 || persistent)) {
+                    queryForObject("SELECT count(*) FROM pg_sleep(3)",Long.class);
+                    fail("The acceptance statement timeout did not fire");
+                }
+                return updated;
+            }
+        };
+        var retryingWorker = new ValidationWorker(faultingJdbc,workerTx,clock,staging,gate);
+        if (persistent) {
+            assertThrows(QueryTimeoutException.class, () -> retryingWorker.execute(work));
+            assertEquals("VALIDATING",intakes.detail(principal,caseId,intake).state());
+            assertEquals(0,scoped("SELECT count(*) FROM rr.input_version WHERE workspace_id=?",Integer.class,workspace));
+            assertEquals(0L,scoped("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,workspace));
+            assertEquals(1L,jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1",Long.class));
+        } else {
+            retryingWorker.execute(work);
+            var accepted = intakes.detail(principal,caseId,intake);
+            assertEquals("ACCEPTED",accepted.state());
+            assertEquals(new IntakeService.Counts(1,1,1),accepted.counts());
+            assertEquals(1,scoped("SELECT count(*) FROM rr.input_version WHERE workspace_id=?",Integer.class,workspace));
+            assertEquals(2,scoped("SELECT count(*) FROM rr.artifact WHERE workspace_id=?",Integer.class,workspace));
+            assertEquals(scoped("SELECT used_bytes FROM rr.workspace WHERE workspace_id=?",Long.class,workspace),
+                scoped("SELECT charged_bytes FROM rr.quota_allocation WHERE workspace_id=?",Long.class,workspace));
+            awaitCleanup();
+        }
+        assertEquals(2,faultingJdbc.orderWrites);
     }
     @Test void twoHeldPairsRejectAThirdBeforeReadingItsBody(){
         byte[] p=provider(),a=application();submit("rr09_capacity_cmd_01",p,a);submit("rr09_capacity_cmd_02",p,a);var untouched=new InputStream(){@Override public int read(){fail("capacity rejection must precede body read");return -1;}};String digest=dev.reconrail.evidence.codec.EvidencePair.hash(p);assertEquals("intake_capacity_reached",assertThrows(IntakeProblem.class,()->intakes.receive(principal,caseId,"rr09_capacity_cmd_03",digest,dev.reconrail.evidence.codec.EvidencePair.hash(a),"multipart/form-data; boundary=x",null,null,untouched)).code());assertEquals(2,jdbc.queryForObject("SELECT staged_pairs FROM rr.service_admission WHERE singleton=1",Long.class));}
