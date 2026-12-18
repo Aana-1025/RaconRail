@@ -36,9 +36,11 @@ public class SessionConfiguration {
     @Bean JdbcAuthorityProbe lifecycleAuthority(@Qualifier("accessJdbc") JdbcTemplate jdbc,
         @Qualifier("accessTransactions") DataSourceTransactionManager manager){return new JdbcAuthorityProbe(jdbc, manager);}
     @Bean AccountBinder accountBinder(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") DataSourceTransactionManager manager){return new AccountBinder(jdbc,manager);}
-    @Bean(destroyMethod="close") BoundedJdbcSessions sessionRepository(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") DataSourceTransactionManager manager,Clock clock){
+    @Bean(destroyMethod="close")
+    @DependsOn("runRuntime")
+    BoundedJdbcSessions sessionRepository(@Qualifier("accessJdbc") JdbcTemplate jdbc,@Qualifier("accessTransactions") DataSourceTransactionManager manager,Clock clock){
         var sessions=new BoundedJdbcSessions(jdbc,manager,new SessionAttributeCodec(SessionEnvelope.ephemeral()),clock);
-        // A fresh unpredictable process key/counter never attempts to decode old sessions.
+        // Invalidate old sessions only after this runtime has passed startup admission.
         sessions.invalidateForFreshKey();return sessions;
     }
     @Bean CookieSerializer cookieSerializer(Environment e){var serializer=new DefaultCookieSerializer();boolean dev=e.getProperty("rr.auth.development",Boolean.class,false);serializer.setCookieName(dev?"rr_dev_session":"__Host-rr_session");serializer.setUseSecureCookie(!dev);serializer.setUseHttpOnlyCookie(true);serializer.setCookiePath("/");serializer.setSameSite("Lax");return serializer;}
