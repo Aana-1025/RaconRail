@@ -11,6 +11,7 @@ let server;
 try {
   server = await preview({
     root: fileURLToPath(new URL('../frontend/', import.meta.url)),
+    build: { outDir: fileURLToPath(new URL('../target/classes/static/', import.meta.url)) },
     preview: { host: '127.0.0.1', port: 0, strictPort: true },
   });
   const { port } = server.httpServer.address();
