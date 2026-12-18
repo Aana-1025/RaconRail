@@ -40,7 +40,7 @@ def run_canonical(domain,layout,value):
             return b'\x04'+struct.pack('>q',micros)
         raise ValueError(kind)
     return domain.encode('ascii')+b'\0'+struct.pack('>I',1)+obj(layout,value)
-def verify(root,env,evidence):
+def verify(root,env,evidence,*,runtime=None):
     stage='setup';container=None;app=None;checks=[]
     def port():
         with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
@@ -48,7 +48,9 @@ def verify(root,env,evidence):
         p=subprocess.run(args,capture_output=True,text=True,timeout=120)
         if p.returncode:raise RuntimeError('Owned integration resource operation failed')
         return p.stdout.strip()
-    kcport=port();appport=port();origin=f'http://127.0.0.1:{appport}';issuer=f'http://127.0.0.1:{kcport}/realms/reconrail'
+    kcport,appport=runtime.ports if runtime else (port(),port())
+    origin=f'http://127.0.0.1:{appport}';issuer=f'http://127.0.0.1:{kcport}/realms/reconrail'
+    fixture_root=runtime.fixture_root if runtime else root/'tmp'
     class LoopbackCookiePolicy(http.cookiejar.DefaultCookiePolicy):
         def return_ok_secure(self,cookie,request):
             uri=urlsplit(request.get_full_url())
@@ -64,12 +66,13 @@ def verify(root,env,evidence):
             prepared.prepare_cookies(prepared._cookies)
             return prepared
     try:
-        if not (root/'tmp').resolve().is_relative_to(root.resolve()):raise RuntimeError('Unsafe temporary root')
-        with tempfile.TemporaryDirectory(prefix='rr-oidc-',dir=root/'tmp') as directory:
+        if not fixture_root.resolve().is_relative_to(root.resolve()):raise RuntimeError('Unsafe temporary root')
+        with tempfile.TemporaryDirectory(prefix='rr-oidc-',dir=fixture_root) as directory:
             temp=Path(directory);client_secret=secrets.token_urlsafe(32);passwords={u:secrets.token_urlsafe(20) for u in ['alice','bob']}
             realm={'realm':'reconrail','enabled':True,'duplicateEmailsAllowed':True,'registrationAllowed':False,'resetPasswordAllowed':False,'clients':[{'clientId':'reconrail-local','enabled':True,'publicClient':False,'secret':client_secret,'standardFlowEnabled':True,'directAccessGrantsEnabled':False,'redirectUris':[origin+'/login/oauth2/code/reconrail'],'webOrigins':[origin],'attributes':{'pkce.code.challenge.method':'S256'}}],'users':[{'username':u,'firstName':'Local','lastName':'Fixture','enabled':True,'email':'same-synthetic@example.invalid','emailVerified':True,'credentials':[{'type':'password','value':passwords[u],'temporary':False}]} for u in passwords]}
             realmfile=temp/'realm.json';realmfile.write_text(json.dumps(realm),encoding='utf-8')
-            container=run(['docker','run','--detach','--rm','--name','rr-idp-'+secrets.token_hex(5),'--label','dev.reconrail.test=oidc','--memory','1g','--cpus','2','--publish',f'127.0.0.1:{kcport}:8080','--mount',f'type=bind,source={realmfile},target=/opt/keycloak/data/import/realm.json,readonly',IMAGE,'start-dev','--import-realm',f'--hostname=http://127.0.0.1:{kcport}','--http-enabled=true'])
+            idp_network,idp_port=runtime.idp_network() if runtime else (['--publish',f'127.0.0.1:{kcport}:8080'],[])
+            container=run(['docker','run','--detach','--rm','--name','rr-idp-'+secrets.token_hex(5),'--label','dev.reconrail.test=oidc','--memory','1g','--cpus','2',*idp_network,'--mount',f'type=bind,source={realmfile},target=/opt/keycloak/data/import/realm.json,readonly',IMAGE,'start-dev','--import-realm',f'--hostname=http://127.0.0.1:{kcport}','--http-enabled=true',*idp_port])
             # Cold Keycloak augmentation plus its first schema creation can exceed
             # 90 seconds on a resource-constrained shared Docker Desktop host.
             for n in range(180):
@@ -91,7 +94,14 @@ def verify(root,env,evidence):
             java=str(Path(env['JAVA_HOME'])/'bin'/('java.exe' if os.name=='nt' else 'java'))
             def start_application(logname):
                 output=(evidence/logname).open('w',encoding='utf-8')
-                process=subprocess.Popen([java,'-Duser.timezone=UTC','-jar',str(root/'target/reconrail-0.1.0-SNAPSHOT.jar'),f'--server.port={appport}'],env=appenv,stdout=output,stderr=subprocess.STDOUT)
+                try:
+                    if runtime:
+                        process=runtime.start_application(appenv,output)
+                    else:
+                        process=subprocess.Popen([java,'-Duser.timezone=UTC','-jar',str(root/'target/reconrail-0.1.0-SNAPSHOT.jar'),f'--server.port={appport}'],env=appenv,stdout=output,stderr=subprocess.STDOUT)
+                except Exception:
+                    output.close()
+                    raise
                 for n in range(60):
                     try:
                         ready=requests.get(origin+'/api/session',timeout=2)
