@@ -1,16 +1,8 @@
-import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useMatches } from 'react-router';
 import styles from './shell.module.css';
 
 const Arrow = () => <span aria-hidden="true">↗</span>;
-const ComparisonLens = lazy(() => import('./scene/comparison-lens'));
-
-class LensBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
-  render() { return this.state.failed ? <span hidden data-lens-load-failed/> : this.props.children; }
-}
-
 export function Shell() {
   const location = useLocation();
   const pageName = useMatches().at(-1)?.handle;
@@ -59,79 +51,19 @@ const descriptions: Record<Step, {title: string; text: string}> = {
 export function EvidencePlayground() {
   const [source, setSource] = useState<Source>('provider');
   const [step, setStep] = useState<Step>('sources');
-  const [angle, setAngle] = useState(0);
   const [spread, setSpread] = useState(false);
-  const lensRef = useRef<HTMLDivElement>(null);
-  const sceneRef = useRef<HTMLDivElement>(null);
-  const [loadLens, setLoadLens] = useState(false);
-  const [visible, setVisible] = useState(false);
-  const [paused, setPaused] = useState(() => {
-    try { return localStorage.getItem('rr.motion.paused') === 'true'; }
-    catch { return false; }
-  });
-  const [reduced, setReduced] = useState(false);
-  useEffect(() => {
-    const media = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const update = () => setReduced(media.matches);
-    update(); media.addEventListener('change', update);
-    return () => media.removeEventListener('change', update);
-  }, []);
-  useEffect(() => {
-    const lens = lensRef.current;
-    if (!lens || typeof WebGL2RenderingContext === 'undefined') return;
-    if (!('IntersectionObserver' in window)) {
-      setLoadLens(true);
-      return;
-    }
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
-      setLoadLens(true);
-      observer.disconnect();
-    }, { rootMargin: '160px' });
-    observer.observe(lens);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    const scene = sceneRef.current;
-    if (!scene) return;
-    let inView = !('IntersectionObserver' in window);
-    const sync = () => setVisible(inView && !document.hidden);
-    const observer = 'IntersectionObserver' in window ? new IntersectionObserver(([entry]) => {
-      inView = entry.isIntersecting;
-      sync();
-    }) : undefined;
-    observer?.observe(scene);
-    document.addEventListener('visibilitychange', sync);
-    sync();
-    return () => {
-      observer?.disconnect();
-      document.removeEventListener('visibilitychange', sync);
-    };
-  }, []);
-  const playing = !paused && !reduced;
-  const toggleMotion = () => {
-    const next = !paused;
-    setPaused(next);
-    try { localStorage.setItem('rr.motion.paused', String(next)); }
-    catch { /* Storage may be blocked; the current page's native control still works. */ }
-  };
-  return <section className={styles.playground} aria-labelledby="playground-title" data-playing={playing} data-spread={spread}>
+
+  return <section className={styles.playground} aria-labelledby="playground-title" data-spread={spread}>
     <h2 id="playground-title" className={styles.visuallyHidden}>Explore the synthetic evidence story</h2>
-    <div className={styles.scene} ref={sceneRef} data-visible={visible}>
-      <div className={styles.sceneGlow} aria-hidden="true"/>
-      <div className={`${styles.artCard} ${styles.providerArt}`} aria-hidden="true"><p>01 / PROVIDER EVIDENCE</p><div className={styles.paymentTile}><span>PAYMENT INTENT</span><strong>pi_demo</strong><span>SAVED · SANDBOX</span><i/></div><h3>The payment story.</h3><p>A saved provider projection</p><span className={styles.miniLink}>pi_demo ↔ ch_demo</span></div>
-      <div className={styles.lensGroup} ref={lensRef} aria-hidden="true">
-        {loadLens && <LensBoundary><Suspense fallback={null}><ComparisonLens angle={angle} playing={playing}/></Suspense></LensBoundary>}
-        <div className={styles.ring} data-angle={angle % 180}/>
-        <div className={styles.lensCenter}><span>⇄</span><p>Comparison lens</p><small>Another perspective</small></div>
-      </div>
-      <div className={`${styles.artCard} ${styles.applicationArt}`} aria-hidden="true"><p>02 / APPLICATION EVIDENCE</p><div className={styles.receipt}><span>ORDER EXPECTATION</span><strong>order_demo</strong><hr/><b>1000</b><span>USD minor units</span><hr/><span>awaiting_payment</span></div><h3>The order story.</h3><p>An independent expectation</p></div>
-      <div className={styles.chargeToken} aria-hidden="true"><span>↔</span><div><small>EXPLICIT CHARGE LINK</small><p>ch_demo ↔ pi_demo</p></div></div>
-      <div className={styles.satellites} aria-hidden="true"><span><i>01 / STATE</i>Review context</span><span><i>02 / CURRENCY</i>USD ↔ USD</span><span><i>03 / AMOUNT</i>1000 ↔ 1000</span></div>
+    <div className={styles.scene} aria-hidden="true">
+      <div className={styles.artCard}><p>01 / PROVIDER EVIDENCE</p><div className={styles.paymentTile}><span>PAYMENT INTENT</span><strong>pi_demo</strong><span>SAVED · SANDBOX</span><i/></div><h3>The payment story.</h3><p>A saved provider projection</p><span className={styles.miniLink}>pi_demo ↔ ch_demo</span></div>
+      <div className={styles.artCard}><p>02 / APPLICATION EVIDENCE</p><div className={styles.receipt}><span>ORDER EXPECTATION</span><strong>order_demo</strong><hr/><b>1000</b><span>USD minor units</span><hr/><span>awaiting_payment</span></div><h3>The order story.</h3><p>An independent expectation</p></div>
+      <div className={styles.chargeToken}><span>↔</span><div><small>EXPLICIT CHARGE LINK</small><p>ch_demo ↔ pi_demo</p></div></div>
+      <div className={styles.satellites}><span><i>01 / STATE</i>Review context</span><span><i>02 / CURRENCY</i>USD ↔ USD</span><span><i>03 / AMOUNT</i>1000 ↔ 1000</span></div>
     </div>
     <p className={styles.syntheticLabel}>A fixed synthetic story · no live payments · no analysis has run</p>
     <div className={styles.playControls}><div role="group" aria-label="Example perspective">{(['sources','compare','trace'] as Step[]).map((s,i) => <button key={s} aria-pressed={step===s} onClick={() => setStep(s)}><span>0{i+1}</span> {s[0].toUpperCase()+s.slice(1)}</button>)}</div>
-      <div className={styles.sceneControls}><button onClick={() => setSpread(s=>!s)} aria-pressed={spread}>◇ {spread?'Gather':'Spread'} evidence</button><button onClick={() => setAngle(a=>(a+45)%360)}>↻ Turn lens</button><button onClick={() => {setAngle(0);setSpread(false);setStep('sources');setSource('provider');}}>Reset</button><button onClick={toggleMotion} disabled={reduced}>{reduced?'Reduced motion':paused?'Resume motion':'Pause motion'}</button></div>
+      <div className={styles.sceneControls}><button onClick={() => setSpread(s=>!s)} aria-pressed={spread}>{spread?'Gather':'Spread'} evidence</button><button onClick={() => {setSpread(false);setStep('sources');setSource('provider');}}>Reset</button></div>
     </div>
     <div className={styles.readout}><div className={styles.readoutIntro}><p className={styles.eyebrow}>{step} / synthetic illustration</p><h2>{descriptions[step].title}</h2><p>{descriptions[step].text}</p></div>
       <div className={styles.sourceDetails}><div role="group" aria-label="Inspect a saved source"><button aria-pressed={source==='provider'} onClick={()=>setSource('provider')}>Provider source</button><button aria-pressed={source==='application'} onClick={()=>setSource('application')}>Application source</button></div>
@@ -145,7 +77,7 @@ export function Guide() {
   return <article className={styles.document}><p className={styles.eyebrow}>The ReconRail guide</p><h1 tabIndex={-1}>Start with the evidence.</h1><p className={styles.lead}>ReconRail is designed to compare two saved sandbox observations against explicit expectations.</p><ol className={styles.guideSteps}><li><h2>Save two independent perspectives</h2><p>One provider artifact and one application-order artifact. The supported contract is strict JSON with declared versions, identities and observation context. Raw provider responses are not accepted as-is.</p></li><li><h2>Review before drawing a conclusion</h2><p>Check the order-to-PaymentIntent and latest-Charge links. Missing or ambiguous evidence must remain visible. Observation time is different from upload time.</p></li><li><h2>Keep the questions separate</h2><p>State, amount and currency each have their own eligibility and limitations. An individually consistent check does not mean a payment is repaired or globally correct.</p></li></ol><aside className={styles.notice}><h2>Try the sandbox example</h2><p>Explore fixed synthetic evidence first. Open your workspace when you are ready to compare your own supported sandbox files.</p></aside><Link className={styles.primary} to="/example">Explore the example <Arrow/></Link></article>;
 }
 export function Example() {
-  return <><header className={styles.exampleHeading}><p className={styles.eyebrow}>Look closer</p><h1 tabIndex={-1}>Two perspectives, side by side.</h1><p>Explore a fixed synthetic illustration. Select a source, change perspective or turn the comparison lens.</p></header><EvidencePlayground/></>;
+  return <><header className={styles.exampleHeading}><p className={styles.eyebrow}>Look closer</p><h1 tabIndex={-1}>Two perspectives, side by side.</h1><p>Explore a fixed synthetic illustration. Compare the two stories or inspect a saved source.</p></header><EvidencePlayground/></>;
 }
 export function Unavailable() {
   return <section className={styles.document}><p className={styles.eyebrow}>Not connected in this slice</p><h1 tabIndex={-1}>This control is coming later.</h1><p className={styles.lead}>Private case creation and reopening are available now.</p><p>Evidence intake and account lifecycle controls are still gated. This page cannot accept files, credentials, or destructive requests.</p><div className={styles.actions}><Link className={styles.primary} to="/cases">Open private cases <Arrow/></Link><Link className={styles.secondary} to="/guide">Read the guide</Link></div></section>;

@@ -577,7 +577,7 @@
       "ui": {
         "status": "IMPLEMENTED",
         "commands": ["java-version","javac-version","node-version","npm-version","maven-verify","orbit-browser"],
-        "scope": "Local Orbit hero browser behavior, responsive viewport checks, native controls and fallback. Physical device performance and complete product accessibility require separate evidence."
+        "scope": "Static evidence cards, responsive viewport checks, and native controls in Chromium. Complete product accessibility requires separate evidence."
       }
     }
   }

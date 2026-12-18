@@ -1,22 +1,17 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
 import { MemoryRouter } from 'react-router';
 import { EvidencePlayground, Unavailable } from './shell';
 
-beforeEach(() => {
-  localStorage.clear();
-  vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches:false, addEventListener:vi.fn(), removeEventListener:vi.fn() }));
-});
 describe('native synthetic shell', () => {
-  it('persists only the nonsensitive pause preference across a new scene mount', () => {
-    const first=render(<EvidencePlayground/>);
-    fireEvent.click(screen.getByRole('button',{name:'Pause motion'}));
-    expect(localStorage.getItem('rr.motion.paused')).toBe('true');
-    expect(localStorage.length).toBe(1);
-    first.unmount();
-    const second=render(<EvidencePlayground/>);
-    expect(second.container.querySelector('section')?.getAttribute('data-playing')).toBe('false');
-    expect(screen.getByRole('button',{name:'Resume motion'})).toBeTruthy();
+  it('spreads and gathers the evidence cards', () => {
+    const {container}=render(<EvidencePlayground/>);
+    fireEvent.click(screen.getByRole('button',{name:'Spread evidence'}));
+    const gather=screen.getByRole('button',{name:'Gather evidence'});
+    expect(gather.getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('section')?.getAttribute('data-spread')).toBe('true');
+    fireEvent.click(gather);
+    expect(screen.getByRole('button',{name:'Spread evidence'}).getAttribute('aria-pressed')).toBe('false');
   });
   it('keeps example status qualified and changes the inspected source', () => {
     render(<EvidencePlayground/>);
@@ -29,21 +24,10 @@ describe('native synthetic shell', () => {
     fireEvent.click(screen.getByRole('button',{name:'Reset'}));
     expect(screen.getByRole('button',{name:'Provider source'}).getAttribute('aria-pressed')).toBe('true');
   });
-  it('honors live OS reduced-motion changes and cleans up the listener', () => {
-    let listener: (()=>void)|undefined;
-    const media={matches:false,addEventListener:vi.fn((_type,callback)=>{listener=callback;}),removeEventListener:vi.fn()};
-    vi.stubGlobal('matchMedia',vi.fn().mockReturnValue(media));
-    const {container,unmount}=render(<EvidencePlayground/>);
-    expect(container.querySelector('section')?.getAttribute('data-playing')).toBe('true');
-    fireEvent.click(screen.getByRole('button',{name:'Pause motion'}));
-    expect(container.querySelector('section')?.getAttribute('data-playing')).toBe('false');
-    fireEvent.click(screen.getByRole('button',{name:'Resume motion'}));
-    media.matches=true;
-    act(()=>listener?.());
-    expect(container.querySelector('section')?.getAttribute('data-playing')).toBe('false');
-    expect((screen.getByRole('button',{name:'Reduced motion'}) as HTMLButtonElement).disabled).toBe(true);
-    unmount();
-    expect(media.removeEventListener).toHaveBeenCalled();
+  it('presents evidence without the lens or decorative motion controls', () => {
+    const {container}=render(<EvidencePlayground/>);
+    expect(container.querySelector('canvas')).toBeNull();
+    expect(screen.queryByRole('button',{name:/turn lens|motion/i})).toBeNull();
   });
   it('offers no file, credential or destructive form on later unavailable controls', () => {
     const {container}=render(<MemoryRouter><Unavailable/></MemoryRouter>);
