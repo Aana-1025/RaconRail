@@ -52,9 +52,11 @@ it('hides case data while deletion is pending and checks the original command wi
   const submit = await screen.findByRole('button', { name: 'Delete case' });
   expect((submit as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('checkbox'));
+  submit.focus();
   fireEvent.click(submit);
   expect(await screen.findByText(/outcome is unconfirmed/)).toBeTruthy();
   expect(screen.queryByDisplayValue(item.title)).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Case deletion' }));
   const init = request.mock.calls[3][1] as RequestInit;
   const key = new Headers(init.headers).get('Command-Key');
   expect(key).toBeTruthy();

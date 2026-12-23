@@ -31,6 +31,7 @@ function Settings({ api, initial, canDelete }: { api: CaseTransport; initial: Ca
   const queries = useQueryClient();
   const navigate = useNavigate();
   const controller = useRef<AbortController>(undefined);
+  const deletionHeading = useRef<HTMLHeadingElement>(null);
   const [current, setCurrent] = useState(initial);
   const [draft, setDraft] = useState<Draft>({});
   const [working, setWorking] = useState(false);
@@ -46,6 +47,10 @@ function Settings({ api, initial, canDelete }: { api: CaseTransport; initial: Ca
     controller.current = active;
     return () => active.abort();
   }, []);
+  const showDeletion = Boolean(deleting);
+  useEffect(() => {
+    if (showDeletion) deletionHeading.current?.focus();
+  }, [showDeletion]);
   const { value, etag } = current;
   const archived = value.state === 'ARCHIVED';
   const disabled = working || stale || Boolean(pending);
@@ -157,7 +162,7 @@ function Settings({ api, initial, canDelete }: { api: CaseTransport; initial: Ca
   }
 
   if (deleting) return <section className={styles.paper} aria-labelledby="delete-pending">
-    <h2 id="delete-pending">Case deletion</h2>
+    <h2 id="delete-pending" ref={deletionHeading} tabIndex={-1}>Case deletion</h2>
     <p role="status">{deleteStatus}</p>
     <button type="button" className={styles.secondary} disabled={working} onClick={() => void checkDeletion(deleting)}>Check outcome</button>
     <button type="button" className={styles.secondary} disabled={working} onClick={() => void deleteCase(deleting)}>Retry the same command</button>
