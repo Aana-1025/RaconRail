@@ -102,6 +102,82 @@ class RunJdbcIT {
         }
     }
 
+    @Test void findingBatchRetriesOnePostgresLockTimeout() throws Exception {
+        verifyFindingLockTimeout(21, 1);
+    }
+
+    @Test void findingBatchFailsAndCleansUpAfterSecondLockTimeout() throws Exception {
+        verifyFindingLockTimeout(22, 2);
+    }
+
+    private void verifyFindingLockTimeout(int fixtureId, int releaseAfterTimeouts) throws Exception {
+        Fixture fixture = seed(fixtureId);
+        var task = Tasks.oneTime("rr-analysis-run-v1", RunWork.class).execute((instance, context) -> {});
+        var client = SchedulerClient.Builder.create(new TransactionAwareDataSourceProxy(controlSource), task)
+            .tableName("rr_internal.scheduled_tasks").serializer(new WorkSerializer()).build();
+        var service = new RunService(control, new DataSourceTransactionManager(controlSource), CLOCK,
+            new RunSchedulerProducer(client, task), lifecycle);
+        UUID run = UUID.fromString(service.start(fixture.principal(), fixture.caseId(),
+            "finding_lock_timeout_01", request(fixture)).view().id());
+        var manager = new DataSourceTransactionManager(workerSource);
+        var work = new RunWork(1, fixture.workspaceId(), fixture.caseId(), run, 1, 1);
+        var timeouts = new java.util.concurrent.atomic.AtomicInteger();
+
+        try (var blocker = ownerSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            var findingWriter = new JdbcTemplate(workerSource) {
+                @Override public int update(String sql, Object... args) {
+                    try {
+                        return super.update(sql, args);
+                    } catch (org.springframework.dao.DataAccessException failure) {
+                        if (sql.startsWith("INSERT INTO rr.finding")) {
+                            var cause = assertInstanceOf(java.sql.SQLException.class, failure.getMostSpecificCause());
+                            assertEquals("55P03", cause.getSQLState());
+                            if (timeouts.incrementAndGet() == releaseAfterTimeouts) {
+                                try {
+                                    blocker.rollback();
+                                } catch (java.sql.SQLException rollback) {
+                                    throw new AssertionError(rollback);
+                                }
+                            }
+                        }
+                        throw failure;
+                    }
+                }
+            };
+            var result = new ResultExecutor(findingWriter, manager, CLOCK, lifecycle, boundary -> {
+                if (!"manifest".equals(boundary)) return;
+                // The finding insert's seal trigger must acquire this manifest row lock.
+                try (var lock = blocker.prepareStatement("SELECT sealed FROM rr.output_manifest WHERE run_id=? FOR UPDATE")) {
+                    lock.setObject(1, run);
+                    try (var rows = lock.executeQuery()) {
+                        assertTrue(rows.next());
+                        assertFalse(rows.getBoolean(1));
+                    }
+                } catch (java.sql.SQLException failure) {
+                    throw new AssertionError(failure);
+                }
+            });
+            var runWorker = new RunWorker(worker, manager, CLOCK, runtime, result, lifecycle);
+            boolean recovered = releaseAfterTimeouts == 1;
+            if (recovered) {
+                runWorker.execute(work);
+            } else {
+                assertThrows(org.springframework.dao.DataAccessException.class, () -> runWorker.execute(work));
+            }
+            assertEquals(releaseAfterTimeouts, timeouts.get());
+            assertEquals(recovered ? "PUBLISHED" : "FAILED", owner.queryForObject(
+                "SELECT operational_phase FROM rr.analysis_run WHERE run_id=?", String.class, run));
+            assertEquals(1, owner.queryForObject("SELECT count(*) FROM rr.run_attempt WHERE run_id=?", Integer.class, run));
+            assertEquals(recovered ? 1 : 0, owner.queryForObject("SELECT count(*) FROM rr.publication WHERE run_id=?", Integer.class, run));
+            assertEquals(recovered ? 3 : 0, owner.queryForObject("SELECT count(*) FROM rr.finding WHERE run_id=?", Integer.class, run));
+            assertEquals(recovered ? 1 : 0, owner.queryForObject("SELECT count(*) FROM rr.output_manifest WHERE run_id=?", Integer.class, run));
+            assertEquals(0L, owner.queryForObject("SELECT reserved_bytes FROM rr.workspace WHERE workspace_id=?", Long.class, fixture.workspaceId()));
+        } finally {
+            owner.update("DELETE FROM rr_internal.scheduled_tasks WHERE task_name='rr-analysis-run-v1' AND task_instance=?", run.toString());
+        }
+    }
+
     private static void awaitLatch(CountDownLatch latch) {
         try {
             assertTrue(latch.await(5, TimeUnit.SECONDS), "The other transaction did not reach the expected boundary");

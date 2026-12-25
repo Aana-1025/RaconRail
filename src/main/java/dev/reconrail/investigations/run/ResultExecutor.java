@@ -9,6 +9,7 @@ import dev.reconrail.lifecycle.IoGate;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.security.*;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.*;
 import java.time.temporal.ChronoUnit;
@@ -16,6 +17,7 @@ import java.util.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Profile;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -40,7 +42,8 @@ final class ResultExecutor implements RunAttemptExecutor {
         commit(claim,()->initialize(claim,created));failures.reached("manifest");
         for(int from=0;from<rows.size();from+=BATCH_SIZE){
             var batch=rows.subList(from,Math.min(rows.size(),from+BATCH_SIZE));
-            commit(claim,()->write(claim,batch));failures.reached("batch");
+            writeBatch(claim, batch);
+            failures.reached("batch");
         }
         var totals = new PublicationTotals(rows.size(), rows.stream().mapToLong(OutputRow::bytes).sum(),
                 Math.addExact(Math.addExact(result.paymentIntents(), result.charges()), result.orders()),
@@ -50,6 +53,20 @@ final class ResultExecutor implements RunAttemptExecutor {
 
     private void commit(RunWorker.Claim claim,Runnable action){
         lifecycle.transaction(claim.authority(),()->{action.run();return null;});
+    }
+
+    private void writeBatch(RunWorker.Claim claim, List<OutputRow> batch) {
+        try {
+            commit(claim, () -> write(claim, batch));
+        } catch (DataAccessException failure) {
+            if (!(failure.getMostSpecificCause() instanceof SQLException sql)
+                    || !"55P03".equals(sql.getSQLState())
+                    || !clock.instant().isBefore(claim.deadlineAt())) {
+                throw failure;
+            }
+            // The failed transaction rolled back. Retry the same batch under fresh authority checks.
+            commit(claim, () -> write(claim, batch));
+        }
     }
 
     @Override public boolean cleanup(RunWorker.Claim claim){
